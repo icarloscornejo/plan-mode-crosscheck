@@ -2,6 +2,29 @@
 
 All notable changes to Plan Mode Crosscheck. Follows SemVer.
 
+## 3.16.0
+
+A nightly dream: crosscheck learns from its own audits.
+
+- **`--dream`.** `crosscheck --dream [--date D] [--repo PATH] [--dry-run]`
+  reads one local day (default: yesterday) of run records and reports, asks one
+  cheap `claude -p` per report which findings were real or false alarms, then
+  one organizer call, and commits `dream/learnings.md`, `dream/proposals.md`
+  and a counts-only report on a new branch `dream/YYYY-MM-DD`. The branch is
+  built in a detached worktree from the newest unmerged dream branch (else
+  `main`): the current branch, index and working tree are never touched.
+- **No tools, no free text.** Both calls run with `--safe-mode` and an empty
+  tool list. The models answer in a closed vocabulary and the script renders
+  every committed line from a template and computes every number, so no model
+  text reaches git. Lines that do not fit a template go to a private
+  quarantine; nothing is deleted (changed lines move under `## Superseded`).
+- **Run records.** Each `run` line now carries `report` (relative to the state
+  root) and `report_sha256`, so a report joins to its run and a replaced file
+  is noticed. `run_claude` takes an optional tools list (the audits keep
+  `Read,Grep,Glob`).
+- **Scheduling.** Documented in `docs/how-it-works.md` with a launchd example;
+  the plugin installs nothing.
+
 ## 3.15.0
 
 Several Claude advisors, each with its own model and effort.

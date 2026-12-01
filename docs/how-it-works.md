@@ -254,6 +254,85 @@ the recorded rounds of two tickets):
 Scoped rounds are in their own block of `--stats`, outside the per-engine
 tables and acceptance rates, which keep describing full rounds.
 
+## The nightly dream (3.16.0)
+
+`crosscheck --dream` learns from the audits of one local day: which findings
+were real and which were false alarms, per engine. It reads the day's `run`
+lines of `metrics.jsonl` and their reports (each run line now names its
+report and carries its sha256, so a report that a later run replaced is
+skipped). Outcomes (incorporated, rejected) live on the round's `findings`
+line; they are joined to a run only when exactly one such line exists for its
+hash, round and repo, and only the outcomes that name the run's engine.
+
+One `claude -p` per report (a cheap model, `haiku` by default) classifies the
+findings; one more (`sonnet`) settles conflicts and nominates proposals. Both
+run with `--safe-mode` and an empty `--tools` list: no shell and no network
+tool. The CLI's own connection to the inference service is the only network
+use. A 429 or any failed call stops the run with no branch.
+
+The result is one commit on `dream/YYYY-MM-DD`, built in a detached worktree
+from the newest dream branch not merged yet (else `main`). Your current
+branch, index and working tree are never touched, and nothing is pushed. The
+commit holds `dream/learnings.md` (per engine and category: real and
+false-alarm counts, with a date), `dream/proposals.md` (a test, a mechanical
+check or a REVIEW.md line for a category that came back in 2 or more rounds)
+and a counts-only report.
+
+The repo may be public, so no model text ever reaches git. The models answer
+in a closed vocabulary (engine id, one of 12 categories, a verdict), and the
+script computes every number and renders every line from a template. A line
+of the base branch that does not fit a template is not republished: it goes
+to the private `dreams/quarantine.txt` in the state directory. Nothing is
+deleted: a line whose counts change moves under `## Superseded <date>`. A
+`CONFLICT` marker is added when the organizer cannot decide. Private extras
+(a report copy listing the units, the ledger of rounds behind the repeat rule)
+stay in `<state>/dreams/`.
+
+```
+crosscheck --dream --repo /path/to/plan-mode-crosscheck            # yesterday
+crosscheck --dream --repo ... --date 2026-05-10 --dry-run          # what it would read
+```
+
+`--max-calls` (default 30, at least 2) caps the calls: one is kept for the
+organizer and reports beyond the budget are listed as skipped. `--dry-run`
+makes no call and writes nothing.
+
+### Scheduling it with launchd
+
+The plugin does not install anything. A launchd job that runs at 02:00 for the
+day that just ended (save as `~/Library/LaunchAgents/crosscheck.dream.plist`,
+then `launchctl load` it; adjust the paths, and point `CLAUDE_CONFIG_DIR` at
+the profile whose audits you want read):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>crosscheck.dream</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/plan-mode-crosscheck/hooks/crosscheck.sh</string>
+    <string>--dream</string>
+    <string>--repo</string>
+    <string>/path/to/plan-mode-crosscheck</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>CLAUDE_CONFIG_DIR</key><string>/path/to/your/claude-profile</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>2</integer><key>Minute</key><integer>0</integer></dict>
+  <key>StandardErrorPath</key><string>/tmp/crosscheck-dream.err</string>
+</dict>
+</plist>
+```
+
+The job needs `jq`, `claude` and `timeout` or `gtimeout` on that `PATH`. In
+the morning, `git branch --no-merged main` shows the night's branch to merge
+or drop.
+
 ## Why audit the finished plan, not research the whole time
 
 Earlier versions of this plugin launched Codex the instant Plan Mode started

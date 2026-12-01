@@ -55,6 +55,9 @@
 #      the automatic per-report `run` lines `publish_report` appends there.
 #      `--stats [FILE...]` summarizes that file (or several, across instances).
 #      Numbers and short labels only, never finding text.
+#   7. `--dream [--date D] [--repo PATH] [--dry-run]`: the nightly learning
+#      pass over one day of audits, committed as a branch dream/YYYY-MM-DD
+#      (see cmd_dream).
 #   Both `--skip` and `--accept-critical` need a token written by this same
 #   script when run as a PostToolUse hook on AskUserQuestion (see
 #   record_user_answers); `--manual` is the user-typed fallback.
@@ -500,7 +503,9 @@ record_failed_run() {
 # and permissions. `--tools` alone would NOT drop MCP tools. Returns claude's
 # exit code (124 on timeout).
 run_claude() {
-  local instructions="$1" body="$2" budget="$3" out_file="$4" timeout_bin="$5" model="$6" effort="$7" task rc
+  # $8 = the tools list; `-` and not `:-` on purpose, so an EMPTY string (the
+  # dream: no tool at all) is kept instead of falling back to the audit tools.
+  local instructions="$1" body="$2" budget="$3" out_file="$4" timeout_bin="$5" model="$6" effort="$7" tools="${8-Read,Grep,Glob}" task rc
   task="$(assemble_task "$instructions" "$body")"
   printf -- '--- %s run (claude) ---\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" >>"$STDERR_LOG_FILE" 2>/dev/null
   local -a model_args=()
@@ -511,7 +516,7 @@ run_claude() {
     --effort "$effort" \
     --output-format json \
     --no-session-persistence \
-    --tools "Read,Grep,Glob" \
+    --tools "$tools" \
     --permission-mode dontAsk \
     >"$out_file" 2>>"$STDERR_LOG_FILE"
   rc=$?
@@ -1369,6 +1374,18 @@ publish_report() {
     return 1
   fi
   log "publish ($mode) engine=$engine ready (${#body} chars) -> $artifact_file"
+
+  # Name the report on its run line (relative to the state root, physical path
+  # like artifact_file) with the sha256 of what was written, so `--dream` can
+  # join a run to its report and notice a file a later run replaced.
+  local canon_state_root report_rel
+  if canon_state_root="$(cd "$STATE_ROOT" 2>/dev/null && pwd -P)"; then
+    report_rel="${artifact_file#"$canon_state_root"/}"
+    if [ "$report_rel" != "$artifact_file" ]; then
+      extra="$(jq -c --arg report "$report_rel" --arg sha "$(shasum -a 256 "$artifact_file" 2>/dev/null | cut -d' ' -f1)" \
+        '. + {report: $report, report_sha256: $sha}' <<<"$extra" 2>/dev/null || printf '%s' "$extra")"
+    fi
+  fi
 
   if [ "$mode" = "plan-review" ] && [ -n "$hash" ]; then
     if write_plan_state "$hash" "reviewed" "$artifact_file"; then
@@ -5169,8 +5186,8 @@ MM_CLAUDE_EOF
   check "CHANGELOG has a 3.10.0 entry that mentions agy" "$(awk '/^## 3\.10\.0/{f=1; next} /^## /{f=0} f' "$changelog_md" 2>/dev/null | grep -c -F 'agy' | awk '{print ($1 > 0) ? "yes" : "no"}')" "yes"
   check "how-it-works says shell is denied for Gemini" "$(tr -s '[:space:]' ' ' <"$(dirname "$run")/../docs/how-it-works.md" 2>/dev/null | grep -q -F 'denies every shell command' && echo yes || echo no)" "yes"
   check "plugin.json version equals the CHANGELOG top entry" "$(jq -r '.version' "$plugin_json" 2>/dev/null)" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')"
-  check "the CHANGELOG top entry is 3.15.0" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.15.0"
-  check "the README badge says 3.15.0" "$(grep -c -F 'badge/version-3.15.0-' "$readme_md" 2>/dev/null)" "1"
+  check "the CHANGELOG top entry is 3.16.0" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.16.0"
+  check "the README badge says 3.16.0" "$(grep -c -F 'badge/version-3.16.0-' "$readme_md" 2>/dev/null)" "1"
   # 55. Context bundle (`--bundle`): the files and symbols a plan names, cut to
   #     the relevant lines, inside the git root and nothing else.
   local bundle_state="$tmp_home/bundle-state" bundle_repo="$tmp_home/bundle-repo" bundle_plan="$tmp_home/bundle-plan.md" bundle_out bundle_index
@@ -5417,6 +5434,153 @@ MM_CLAUDE_EOF
 
   # 54. Hygiene: the sentinel agy was never called, so no test above reached
   #     a real or unstubbed Antigravity CLI.
+  # 56. Dream (`--dream`): the nightly learning pass. A stub `claude` answers
+  #     recorded fixtures by role; no real model is ever called.
+  local dr_root="$tmp_home/dream-state" dr_repo="$tmp_home/dream-repo" dr_stub="$tmp_home/dreamstub" dr_pub_root="$tmp_home/dream-pub"
+  local dr_out dr_rc dr_before dr_text
+  dr_epoch() { date -j -f '%Y-%m-%d %H:%M:%S' "$1 12:00:00" +%s 2>/dev/null || date -d "$1 12:00:00" +%s; }
+  dr_run_line() { # engine mode hash round report date status
+    jq -nc --arg engine "$1" --arg mode "$2" --arg hash "$3" --argjson round "${4:-null}" --arg report "$5" \
+      --argjson ts "$(dr_epoch "$6")" --arg status "$7" --arg sha "$(shasum -a 256 "$dr_root/$5" 2>/dev/null | cut -d' ' -f1)" \
+      '{type:"run",ts:$ts,mode:$mode,engine:$engine,model:"m",effort:"high",round:$round,hash:(if $hash == "" then null else $hash end),repo:"secretrepo",duration_s:5,cost_usd:null}
+       + (if $status == "" then {} else {status:$status} end)
+       + (if $report == "" then {} else {report:$report,report_sha256:$sha} end)'
+  }
+  dr_findings_line() { # hash round outcomes-json
+    jq -nc --arg hash "$1" --argjson round "$2" --argjson outcomes "$3" --argjson ts "$(dr_epoch 2026-05-10)" \
+      '{type:"findings",ts:$ts,hash:$hash,round:$round,engines:"claude,codex",scope:"full",repo:"secretrepo",counts:{},outcomes:$outcomes}'
+  }
+  dr() { HOME="$tmp_home" CROSSCHECK_STATE_DIR="$dr_root" DREAM_STUB_DIR="$dr_stub" PATH="$dr_stub:$PATH" "$run" --dream --repo "$dr_repo" "$@" </dev/null; }
+  dr_calls() { local calls; calls="$(grep -c '^--call--$' "$dr_stub/argv.log" 2>/dev/null)"; printf '%s' "${calls:-0}"; }
+  dr_tree() { (cd "$dr_root" && find . | sort | cksum); }
+  mkdir -p "$dr_root/state/reports" "$dr_stub"
+  local dr_name
+  for dr_name in r1 r2 r3 r4 r5 r7; do printf 'REPORT %s body\nHIGH: something about tests\n' "$dr_name" >"$dr_root/state/reports/$dr_name.md"; done
+  {
+    dr_run_line claude plan-review aaa111 1 state/reports/r1.md 2026-05-10 success
+    dr_run_line codex plan-review aaa111 1 state/reports/r2.md 2026-05-10 success
+    dr_run_line gemini research "" null state/reports/r3.md 2026-05-10 success
+    dr_run_line claude plan-review bbb222 2 state/reports/r4.md 2026-05-10 ""
+    dr_run_line gemini plan-review aaa111 1 state/reports/r1.md 2026-05-09 success
+    dr_run_line claude plan-review ccc333 1 "" 2026-05-10 failed
+    dr_run_line claude plan-review ddd444 1 "" 2026-05-10 success
+    dr_run_line claude plan-review eee555 1 state/reports/gone.md 2026-05-10 success
+    dr_run_line codex plan-review fff666 1 state/reports/r5.md 2026-05-10 success
+    dr_findings_line aaa111 1 '[{"severity":"HIGH","source":"claude","status":"incorporated","reason":null},{"severity":"HIGH","source":"codex","status":"rejected","reason":"out of scope"},{"severity":"MEDIUM","source":"ambos","status":"incorporated","reason":null},{"severity":"LOW","source":"claude2","status":"incorporated","reason":null}]'
+    dr_findings_line bbb222 2 '[{"severity":"MEDIUM","source":"claude","status":"incorporated","reason":null}]'
+    dr_run_line claude plan-review ggg777 1 state/reports/r7.md 2026-05-11 success
+  } >"$dr_root/metrics.jsonl"
+  printf 'REPORT r5 was replaced by another run\n' >"$dr_root/state/reports/r5.md"
+  {
+    echo '#!/usr/bin/env bash'
+    echo 'd="${DREAM_STUB_DIR:?}"'
+    echo 'printf "%s\n" "--call--" "$@" >>"$d/argv.log"'
+    echo 'input="$(cat)"'
+    echo 'n=$(( $(cat "$d/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$d/n"'
+    echo 'printf "%s" "$input" >"$d/stdin.$n"'
+    echo 'if printf "%s" "$input" | grep -q "^DREAM-ORGANIZER"; then role=organizer; else role=analyzer; fi'
+    echo 'mode="$(cat "$d/$role.mode" 2>/dev/null || echo ok)"'
+    echo 'case "$mode" in'
+    echo '  iserror) jq -nc "{type:\"result\",is_error:true,result:\"rate limited\",total_cost_usd:0.01}"; exit 0 ;;'
+    echo '  plain) echo "not json at all"; exit 0 ;;'
+    echo 'esac'
+    echo 'body="$(cat "$d/$role.reply")"'
+    echo '[ "$mode" = fenced ] && body="$(printf "%s\n%s\n%s" "\`\`\`json" "$body" "\`\`\`")"'
+    echo 'jq -nc --arg r "$body" "{type:\"result\",is_error:false,result:\$r,total_cost_usd:0.01,usage:{input_tokens:1,output_tokens:1}}"'
+  } >"$dr_stub/claude"
+  chmod +x "$dr_stub/claude"
+  printf '%s' '{"findings":[{"engine":"codex","severity":"HIGH","category":"test-coverage","verdict":"real"},{"engine":"claude","severity":"LOW","category":"AcmeSecretRepo","verdict":"real"},{"engine":"claude","severity":"LOW","category":"/etc/passwd","verdict":"real"},{"engine":"claude","severity":"LOW","category":"security","verdict":"bogus"}]}' >"$dr_stub/analyzer.reply"
+  printf '%s' '{"entries":[{"engine":"codex","category":"test-coverage","status":"conflict"},{"engine":"claude","category":"AcmeSecretRepo","status":"ok"},{"engine":"claude","category":"test-coverage","status":"ok","real":999,"false_alarm":999}],"proposals":[{"kind":"rule","category":"test-coverage"},{"kind":"test","category":"security"},{"kind":"bogus","category":"test-coverage"},{"kind":"review-line","category":"AcmeSecretRepo"},{"kind":"review-line","category":"test-coverage"}]}' >"$dr_stub/organizer.reply"
+  mkdir -p "$dr_repo/dream"
+  printf '# Dream learnings\n- codex | security | real 2, false-alarm 0 | as of 2026-05-01\n- Acme Client Rollout notes PRIVATEMARK\n\n## Superseded 2026-04-30\n- PRIVATEMARK2 old stuff\n' >"$dr_repo/dream/learnings.md"
+  printf 'base\n' >"$dr_repo/README.md"
+  (cd "$dr_repo" && git init -q -b main . && git add -A && git -c user.email=t@t -c user.name=t commit -q -m base && git checkout -q -b feature) >/dev/null 2>&1
+  printf 'dirty\n' >"$dr_repo/dirty.txt"
+  local dr_metrics_sum dr_repo_status dr_main_head
+  dr_metrics_sum="$(cksum <"$dr_root/metrics.jsonl")"
+  dr_repo_status="$(cd "$dr_repo" && git status --porcelain)"
+  dr_main_head="$(cd "$dr_repo" && git rev-parse main)"
+
+  # The audit side: a published report is named, and fingerprinted, on its run line.
+  mkdir -p "$dr_pub_root"
+  HOME="$tmp_home" CROSSCHECK_STATE_DIR="$dr_pub_root" PATH="$timeout_shim:$claude_stub:$stub_bin:$PATH" "$run" --run --engine claude --mode research --prompt-file "$prompt_file" >/dev/null 2>&1
+  dr_text="$(tail -n 1 "$dr_pub_root/metrics.jsonl" 2>/dev/null)"
+  check "run line names its report relative to the state root" "$(printf '%s' "$dr_text" | jq -r '.report' | grep -c -E '^state/reports/[0-9]+-[0-9]+\.md$')" "1"
+  check "run line carries the sha256 of the published body" "$(printf '%s' "$dr_text" | jq -r '.report_sha256')" "$(shasum -a 256 "$dr_pub_root/$(printf '%s' "$dr_text" | jq -r '.report')" | cut -d' ' -f1)"
+
+  # Dry run and flag validation: zero calls, zero writes.
+  dr_before="$(dr_tree)"
+  dr_out="$(dr --date 2026-05-10 --dry-run --max-calls 3 2>&1)"; dr_rc=$?
+  check "dream --dry-run exits 0" "$dr_rc" "0"
+  check "dream --dry-run lists units, budget and skips" "$(printf '%s' "$dr_out" | grep -c -x -e 'units: 4' -e 'to_analyze: 2' -e 'skipped_budget: 2' -e 'unlinked_runs: 1' -e 'failed_runs: 1' -e 'missing_reports: 1' -e 'replaced_reports: 1')" "7"
+  check "dream --dry-run makes no model call" "$(dr_calls)" "0"
+  check "dream --dry-run leaves the state tree unchanged" "$(dr_tree)" "$dr_before"
+  dr --date 2026-13-45 >/dev/null 2>&1; check "dream rejects a bad --date (exit 2)" "$?" "2"
+  dr --max-calls 1 >/dev/null 2>&1; check "dream rejects --max-calls below 2 (exit 2)" "$?" "2"
+  dr --effort bogus >/dev/null 2>&1; check "dream rejects a bad --effort (exit 2)" "$?" "2"
+  dr --bogus-flag >/dev/null 2>&1; check "dream rejects an unknown flag (exit 2)" "$?" "2"
+
+  # An analyzer that answers plain text is dropped, so there is nothing to organize.
+  printf 'plain' >"$dr_stub/analyzer.mode"
+  dr --date 2026-05-10 >/dev/null 2>&1; dr_rc=$?
+  check "dream with no valid analyzer reply exits 0" "$dr_rc" "0"
+  check "dream with no valid analyzer reply makes no organizer call and no branch" "$(dr_calls)/$(cd "$dr_repo" && git branch --list 'dream/*' | wc -l | tr -d ' ')" "4/0"
+  # A billed error with exit 0 is fatal and leaves nothing behind.
+  printf 'iserror' >"$dr_stub/analyzer.mode"
+  dr --date 2026-05-10 >/dev/null 2>&1; dr_rc=$?
+  check "dream with an is_error reply fails (nonzero)" "$([ "$dr_rc" -ne 0 ] && echo yes || echo no)" "yes"
+  check "a failed dream leaves no branch and no worktree" "$(cd "$dr_repo" && git branch --list 'dream/*' | wc -l | tr -d ' ')/$(cd "$dr_repo" && git worktree list | wc -l | tr -d ' ')" "0/1"
+  printf 'fenced' >"$dr_stub/analyzer.mode"
+  : >"$dr_stub/argv.log"; rm -f "$dr_stub/n" "$dr_stub"/stdin.*
+
+  # Night 1.
+  dr_out="$(dr --date 2026-05-10 2>&1)"; dr_rc=$?
+  check "dream night 1 exits 0 (fenced analyzer JSON accepted)" "$dr_rc" "0"
+  check "dream makes one analyzer call per unit and one organizer call" "$(dr_calls)" "5"
+  check "dream argv: --safe-mode, an EMPTY --tools argument, cheap model and low effort" "$(awk '/^--safe-mode$/{s=1} prev=="--tools" && $0==""{t=1} prev=="--model" && $0=="haiku"{m=1} prev=="--effort" && $0=="low"{e=1} {prev=$0} END{print s+t+m+e}' "$dr_stub/argv.log")" "4"
+  check "dream organizer runs on its own model" "$(grep -c -x 'sonnet' "$dr_stub/argv.log")" "1"
+  check "a unit's prompt holds only its own engine's outcomes" "$(for f in "$dr_stub"/stdin.*; do grep -q '^ENGINE: claude$' "$f" && grep -q 'REPORT r1 body' "$f" && { grep -c -E '^OUTCOME (HIGH claude incorporated|MEDIUM ambos incorporated)' "$f"; grep -c -E '^OUTCOME (HIGH codex|LOW claude2)' "$f"; }; done | tr '\n' ' ')" "2 0 "
+  check "a run with no findings line gets outcomes unknown" "$(grep -l 'OUTCOMES: unknown' "$dr_stub"/stdin.* | wc -l | tr -d ' ')" "1"
+  check "dream never writes to metrics.jsonl" "$(cksum <"$dr_root/metrics.jsonl")" "$dr_metrics_sum"
+  check "the branch dream/2026-05-10 exists with exactly one commit on top of main" "$(cd "$dr_repo" && git rev-list --count main..dream/2026-05-10)/$(cd "$dr_repo" && git rev-parse dream/2026-05-10^)" "1/$dr_main_head"
+  check "the checked-out branch, index and working tree are untouched" "$(cd "$dr_repo" && git branch --show-current)/$(cd "$dr_repo" && git status --porcelain | cksum)" "feature/$(printf '%s\n' "$dr_repo_status" | cksum)"
+  check "no worktree is left behind" "$(cd "$dr_repo" && git worktree list | wc -l | tr -d ' ')" "1"
+  check "commit message is the fixed template" "$(cd "$dr_repo" && git log -1 --format=%B dream/2026-05-10 | head -1)" "dream: 2026-05-10"
+  local dr_learn dr_prop dr_rep
+  dr_learn="$(cd "$dr_repo" && git show dream/2026-05-10:dream/learnings.md)"
+  dr_prop="$(cd "$dr_repo" && git show dream/2026-05-10:dream/proposals.md)"
+  dr_rep="$(cd "$dr_repo" && git show dream/2026-05-10:dream/report-2026-05-10.md)"
+  check "learnings: the script sums the counts and ignores the organizer's numbers" "$(printf '%s' "$dr_learn" | grep -c -x -e '- claude | test-coverage | real 2, false-alarm 0 | as of 2026-05-10' -e '- gemini | test-coverage | real 1, false-alarm 0 | as of 2026-05-10')" "2"
+  check "learnings: CONFLICT is kept in the fixed shape" "$(printf '%s' "$dr_learn" | grep -c -x -e '- codex | test-coverage | real 1, false-alarm 0 | as of 2026-05-10 | CONFLICT')" "1"
+  check "learnings: an entry the organizer left out is carried forward with its date" "$(printf '%s' "$dr_learn" | grep -c -x -e '- codex | security | real 2, false-alarm 0 | as of 2026-05-01')" "1"
+  check "proposals: a category seen in 2 rounds becomes a rule and a REVIEW.md line" "$(printf '%s' "$dr_prop" | grep -c -e 'Add a mechanical check for test-coverage issues (seen in 2 rounds)' -e 'REVIEW.md: Check test-coverage before approving a plan (seen in 2 rounds)')" "2"
+  check "proposals: one round, an invented kind or a made-up category are dropped" "$(printf '%s' "$dr_prop" | grep -c -e security -e bogus -e Acme)" "0"
+  check "branch report holds fixed labels, counts and the summed cost" "$(printf '%s' "$dr_rep" | grep -c -x -e 'read_units: 4' -e 'analyzed: 4' -e 'calls: 5' -e 'cost_usd: 0.0500' -e 'proposals: 2' -e 'conflicts: 1')" "6"
+  check "no private text reaches git: files, commit message or branch name" "$(cd "$dr_repo" && { git show dream/2026-05-10:dream/learnings.md dream/2026-05-10:dream/proposals.md dream/2026-05-10:dream/report-2026-05-10.md; git log -1 --format=%B dream/2026-05-10; git branch --list 'dream/*'; } | grep -c -i -e AcmeSecretRepo -e secretrepo -e '/etc/passwd' -e PRIVATEMARK -e 'Acme')" "0"
+  check "a base line that does not fit the template goes to the private quarantine" "$(grep -c PRIVATEMARK "$dr_root/dreams/quarantine.txt" 2>/dev/null)" "2"
+  check "the local report copy exists with counts only" "$(grep -c -x 'read_units: 4' "$dr_root/dreams/2026-05-10.md" 2>/dev/null)" "1"
+
+  # Rerun: nothing to do, no model call, the local copy is repaired only outside dry-run.
+  dr --date 2026-05-10 >/dev/null 2>&1; dr_rc=$?
+  check "dream rerun for an existing branch exits 0 with no new call" "$dr_rc/$(dr_calls)" "0/5"
+  rm -f "$dr_root/dreams/2026-05-10.md"
+  dr --date 2026-05-10 --dry-run >/dev/null 2>&1
+  check "dry-run does not repair the local copy" "$([ -e "$dr_root/dreams/2026-05-10.md" ] && echo yes || echo no)" "no"
+  dr --date 2026-05-10 >/dev/null 2>&1
+  check "a rerun rebuilds the local copy from the branch report, still no call" "$(grep -c -x 'read_units: 4' "$dr_root/dreams/2026-05-10.md" 2>/dev/null)/$(dr_calls)" "1/5"
+
+  # Night 2 builds on the unmerged night 1 branch.
+  dr --date 2026-05-11 >/dev/null 2>&1; dr_rc=$?
+  check "dream night 2 exits 0" "$dr_rc" "0"
+  check "night 2 branches from the unmerged night 1 branch" "$(cd "$dr_repo" && git rev-parse dream/2026-05-11^)" "$(cd "$dr_repo" && git rev-parse dream/2026-05-10)"
+  dr_learn="$(cd "$dr_repo" && git show dream/2026-05-11:dream/learnings.md)"
+  dr_prop="$(cd "$dr_repo" && git show dream/2026-05-11:dream/proposals.md)"
+  check "night 2: the changed entry is updated and its old line archived once" "$(printf '%s' "$dr_learn" | grep -c -x -e '- claude | test-coverage | real 3, false-alarm 0 | as of 2026-05-11')/$(printf '%s' "$dr_learn" | grep -c -x -e '- claude | test-coverage | real 2, false-alarm 0 | as of 2026-05-10')" "1/1"
+  check "night 2: an unchanged entry keeps its date and is not archived" "$(printf '%s' "$dr_learn" | grep -c -e 'codex | test-coverage | real 1, false-alarm 0 | as of 2026-05-10 | CONFLICT')" "1"
+  check "night 2: a proposal is never added twice when its count changes" "$(printf '%s' "$dr_prop" | grep -c 'Add a mechanical check for test-coverage')" "1"
+  check "night 2: archived lines sit under one dated Superseded heading" "$(printf '%s' "$dr_learn" | grep -c -x '## Superseded 2026-05-11')" "1"
+  check "the main branch never moved" "$(cd "$dr_repo" && git rev-parse main)" "$dr_main_head"
+
   check "selftest never reached an unstubbed agy" "$([ -s "$agy_sentinel_log" ] && cat "$agy_sentinel_log" || echo empty)" "empty"
 
   rm -rf "$tmp_home"
@@ -5428,6 +5592,401 @@ MM_CLAUDE_EOF
     echo "selftest: $failures check(s) failed"
     return 1
   fi
+}
+
+# --- `--dream`: the nightly learning pass over the audits of one local day.
+#
+# Reads the day's `run` lines of metrics.jsonl and their reports (only this
+# instance's own STATE_ROOT), asks one cheap `claude -p` per report which
+# findings were real and which were false alarms, then one organizer call to
+# settle conflicts and nominate proposals. Both calls get NO tool at all (no
+# shell, no network tool); the CLI's own connection to the inference service
+# is the one network use and is inherent.
+#
+# The repo this commits to is public, so no model text ever reaches git: the
+# analyzer and the organizer answer in a closed vocabulary (engine id,
+# category, verdict, status) and this script renders every committed line from
+# a template, computes every number itself and re-renders old lines through
+# the same templates. A base line that does not fit a template is moved to the
+# private $STATE_ROOT/dreams/quarantine.txt, never republished.
+#
+# The result is one commit on a new branch dream/YYYY-MM-DD, built in a
+# detached worktree from the newest dream branch not yet merged (else main), so
+# the current branch, index and working tree are never touched.
+DREAM_CATEGORIES="test-coverage error-handling security performance scope-creep ambiguity edge-case data-contract naming docs process other"
+DREAM_ENGINES="claude claude2 claude3 claude4 codex gemini"
+DREAM_WORK=""
+DREAM_WT=""
+DREAM_TOP=""
+
+dream_cleanup() {
+  if [ -n "$DREAM_WT" ]; then
+    git -C "$DREAM_TOP" worktree remove --force "$DREAM_WT" >/dev/null 2>&1
+    git -C "$DREAM_TOP" worktree prune >/dev/null 2>&1
+    rm -rf "$DREAM_WT"
+  fi
+  [ -z "$DREAM_WORK" ] || rm -rf "$DREAM_WORK"
+}
+
+dream_die() {
+  echo "crosscheck --dream: $*" >&2
+  exit 1
+}
+
+dream_epoch_date() { date -r "$1" +%F 2>/dev/null || date -d "@$1" +%F; }
+dream_day_start() { date -j -f '%Y-%m-%d %H:%M:%S' "$1 00:00:00" +%s 2>/dev/null || date -d "$1 00:00:00" +%s 2>/dev/null; }
+dream_next_date() { date -j -v+1d -f '%Y-%m-%d' "$1" +%F 2>/dev/null || date -d "$1 + 1 day" +%F 2>/dev/null; }
+# True for a real calendar day: the round trip through epoch catches 2026-02-31.
+dream_date_ok() {
+  local day_start
+  [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+  day_start="$(dream_day_start "$1")" && [ -n "$day_start" ] && [ "$(dream_epoch_date "$day_start")" = "$1" ]
+}
+
+# One claude call. $1 = role (analyzer|organizer), $2 = model, $3 = instructions,
+# $4 = body. Sets DREAM_REPLY to the cleaned `.result` text. Returns 0 (reply),
+# 3 (the call worked but the answer is unusable) or 1 (the call itself failed:
+# nonzero exit, timeout or `is_error`, e.g. a 429).
+DREAM_REPLY=""
+DREAM_CALLS=0
+DREAM_CALLS_WITHOUT_COST=0
+dream_call() {
+  local role="$1" model="$2" instructions="$3" body="$4" out_file result_json call_rc cost
+  out_file="$DREAM_WORK/call.out"
+  DREAM_REPLY=""
+  run_claude "$instructions" "$body" "$DREAM_BUDGET" "$out_file" "$DREAM_TIMEOUT_BIN" "$model" "$DREAM_EFFORT" ""
+  call_rc=$?
+  DREAM_CALLS=$((DREAM_CALLS + 1))
+  result_json="$(claude_result_json "$out_file")"
+  if [ -n "$result_json" ]; then
+    cost="$(jq -r '.total_cost_usd // empty' <<<"$result_json" 2>/dev/null)"
+    if [[ "$cost" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      printf '%s\n' "$cost" >>"$DREAM_WORK/costs"
+    else
+      DREAM_CALLS_WITHOUT_COST=$((DREAM_CALLS_WITHOUT_COST + 1))
+    fi
+  else
+    DREAM_CALLS_WITHOUT_COST=$((DREAM_CALLS_WITHOUT_COST + 1))
+  fi
+  if [ "$call_rc" -ne 0 ]; then
+    log "dream $role call failed rc=$call_rc"
+    return 1
+  fi
+  if [ -n "$result_json" ] && [ "$(jq -r '.is_error // false' <<<"$result_json" 2>/dev/null)" = "true" ]; then
+    log "dream $role call returned is_error"
+    return 1
+  fi
+  [ -n "$result_json" ] || return 3
+  # The model may wrap its JSON in a code fence; the fence lines are dropped.
+  DREAM_REPLY="$(jq -r '.result // ""' <<<"$result_json" 2>/dev/null | sed '/^```/d')"
+  jq -e . >/dev/null 2>&1 <<<"$DREAM_REPLY" || return 3
+  return 0
+}
+
+cmd_dream() {
+  local date_arg="" repo_arg="$PWD" analyzer_model="haiku" organizer_model="sonnet" effort="low" max_calls=30 dry_run=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --date) date_arg="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
+      --repo) repo_arg="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
+      --analyzer-model) analyzer_model="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
+      --organizer-model) organizer_model="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
+      --effort) effort="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
+      --max-calls) max_calls="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
+      --dry-run) dry_run=1; shift ;;
+      *) echo "crosscheck --dream: unknown argument '$1'" >&2; return 2 ;;
+    esac
+  done
+  [[ "$max_calls" =~ ^[0-9]+$ ]] && [ "$max_calls" -ge 2 ] || { echo "crosscheck --dream: --max-calls must be an integer of at least 2" >&2; return 2; }
+  valid_claude_effort "$effort" || { echo "crosscheck --dream: --effort must be one of: $CONFIG_CLAUDE_EFFORTS" >&2; return 2; }
+  valid_model_id "$analyzer_model" || { echo "crosscheck --dream: invalid --analyzer-model" >&2; return 2; }
+  valid_model_id "$organizer_model" || { echo "crosscheck --dream: invalid --organizer-model" >&2; return 2; }
+  if [ -z "$date_arg" ]; then
+    # The job runs after midnight: the default is the day that just ended.
+    local now_epoch="${CROSSCHECK_NOW:-}"
+    [[ "$now_epoch" =~ ^[0-9]+$ ]] || now_epoch="$(date +%s)"
+    date_arg="$(dream_epoch_date $((now_epoch - 86400)))"
+  fi
+  dream_date_ok "$date_arg" || { echo "crosscheck --dream: --date must be a real YYYY-MM-DD day" >&2; return 2; }
+  command -v jq >/dev/null 2>&1 || { echo "crosscheck --dream: jq not found on PATH" >&2; return 1; }
+
+  local top branch_name="dream/$date_arg"
+  top="$(git -C "$repo_arg" rev-parse --show-toplevel 2>/dev/null)" || { echo "crosscheck --dream: --repo is not a git repository: $repo_arg" >&2; return 2; }
+  DREAM_TOP="$top"
+  trap 'dream_cleanup' EXIT
+  trap 'dream_cleanup; exit 143' TERM INT
+
+  local dreams_dir="$STATE_ROOT/dreams" local_copy
+  local_copy="$dreams_dir/$date_arg.md"
+  if git -C "$top" show-ref --verify --quiet "refs/heads/$branch_name"; then
+    echo "branch_exists: $branch_name"
+    if [ "$dry_run" -eq 0 ] && [ ! -e "$local_copy" ]; then
+      # The branch is published before the local copy; a rerun repairs the copy
+      # from the branch report (counts only), with no model call.
+      mkdir -p "$dreams_dir" 2>/dev/null
+      atomic_write "$local_copy" "$(git -C "$top" show "$branch_name:dream/report-$date_arg.md" 2>/dev/null)" || true
+    fi
+    return 0
+  fi
+
+  DREAM_WORK="$(mktemp -d -t crosscheck-dream.XXXXXX)" || dream_die "mktemp failed"
+  local canon_root day_start day_end
+  canon_root="$(cd "$STATE_ROOT" 2>/dev/null && pwd -P)" || canon_root=""
+  day_start="$(dream_day_start "$date_arg")"
+  day_end="$(dream_day_start "$(dream_next_date "$date_arg")")"
+
+  # --- Units: one per published report of the day, with the outcomes of its
+  # round that name its engine. Outcomes belong to the round, not to a report,
+  # and carry no text, so they are used only when exactly one findings line
+  # exists for the run's hash, round and repo; otherwise they are unknown. ---
+  : >"$DREAM_WORK/candidates.jsonl"
+  if [ -n "$canon_root" ] && [ -f "$METRICS_FILE" ]; then
+    [ ! -L "$METRICS_FILE" ] || dream_die "metrics file is a symlink, refusing to read it"
+    jq -R -c 'fromjson? | select(type == "object")' "$METRICS_FILE" 2>/dev/null | jq -c -s --argjson start "$day_start" --argjson end "$day_end" '
+      def engine_parts: if . == "ambos" then ["claude", "codex"] else split("+") end;
+      . as $all
+      | $all[] | select(.type == "run" and (.ts | type) == "number" and .ts >= $start and .ts < $end)
+      | (.status // "success") as $status
+      | if ($status != "success" and $status != "degraded") then {kind: "failed"}
+        elif ((.report // "") | type) != "string" or (.report // "") == "" then {kind: "unlinked"}
+        else . as $run
+          | (if $run.mode == "plan-review" and ($run.hash | type) == "string" and ($run.round | type) == "number"
+             then [$all[] | select(.type == "findings" and .hash == $run.hash and .round == $run.round and .repo == $run.repo)] else [] end) as $findings
+          | {kind: "unit", engine: $run.engine, report: $run.report, sha: ($run.report_sha256 // ""),
+             key: (if ($run.hash | type) == "string" and ($run.hash | test("^[0-9a-f]+$")) and ($run.round | type) == "number" and $run.round >= 1 and ($run.round | floor) == $run.round
+                   then "\($run.hash):\($run.round)" else "-" end),
+             outcomes: (if ($findings | length) == 1
+                        then [$findings[0].outcomes[]? | select((.source // "" | engine_parts) | index($run.engine)) | {severity, source, status, reason}]
+                        else null end)}
+        end' >"$DREAM_WORK/candidates.jsonl" 2>/dev/null
+  fi
+  local unit_count=0 unlinked_runs=0 failed_runs=0 missing_reports=0 replaced_reports=0 candidate kind report_path report_sha report_file report_dir
+  while IFS= read -r candidate; do
+    kind="$(jq -r '.kind' <<<"$candidate")"
+    case "$kind" in
+      failed) failed_runs=$((failed_runs + 1)); continue ;;
+      unlinked) unlinked_runs=$((unlinked_runs + 1)); continue ;;
+    esac
+    report_path="$(jq -r '.report' <<<"$candidate")"
+    report_sha="$(jq -r '.sha' <<<"$candidate")"
+    case "$report_path" in ''|/*|*..*) missing_reports=$((missing_reports + 1)); continue ;; esac
+    report_file="$canon_root/$report_path"
+    if [ -L "$report_file" ] || [ ! -f "$report_file" ]; then missing_reports=$((missing_reports + 1)); continue; fi
+    report_dir="$(cd "$(dirname "$report_file")" 2>/dev/null && pwd -P)"
+    case "$report_dir/" in "$canon_root"/*) : ;; *) missing_reports=$((missing_reports + 1)); continue ;; esac
+    if [ "$(shasum -a 256 "$report_file" 2>/dev/null | cut -d' ' -f1)" != "$report_sha" ]; then
+      replaced_reports=$((replaced_reports + 1)); continue
+    fi
+    unit_count=$((unit_count + 1))
+    jq -c --arg file "$report_file" '. + {file: $file}' <<<"$candidate" >"$DREAM_WORK/unit.$unit_count.json"
+  done <"$DREAM_WORK/candidates.jsonl"
+  local analyze_count="$unit_count" skipped_budget=0
+  if [ "$unit_count" -gt $((max_calls - 1)) ]; then
+    analyze_count=$((max_calls - 1))
+    skipped_budget=$((unit_count - analyze_count))
+  fi
+
+  printf 'date: %s\nunits: %s\nto_analyze: %s\nskipped_budget: %s\nunlinked_runs: %s\nfailed_runs: %s\nmissing_reports: %s\nreplaced_reports: %s\n' \
+    "$date_arg" "$unit_count" "$analyze_count" "$skipped_budget" "$unlinked_runs" "$failed_runs" "$missing_reports" "$replaced_reports"
+  [ "$dry_run" -eq 0 ] || return 0
+
+  # --- Analyze ---
+  command -v claude >/dev/null 2>&1 || dream_die "claude not found on PATH"
+  DREAM_TIMEOUT_BIN="$(resolve_timeout_bin)" || dream_die "neither 'timeout' nor 'gtimeout' found on PATH"
+  DREAM_BUDGET="${CROSSCHECK_TIMEOUT:-600}"
+  [[ "$DREAM_BUDGET" =~ ^[1-9][0-9]*$ ]] || DREAM_BUDGET=600
+  DREAM_EFFORT="$effort"
+  mkdir -p "$(dirname "$STDERR_LOG_FILE")" "$dreams_dir" 2>/dev/null || dream_die "cannot create $dreams_dir"
+
+  local categories_json engines_json
+  categories_json="$(printf '%s\n' $DREAM_CATEGORIES | jq -R . | jq -cs .)"
+  engines_json="$(printf '%s\n' $DREAM_ENGINES | jq -R . | jq -cs .)"
+  local analyzer_instructions="You are one analyzer of a nightly review of audit reports. You get ONE audit report written by one auditing engine and, when known, what happened to its findings. Classify every finding of the report. Reply with ONLY a JSON object: {\"findings\":[{\"severity\":\"CRITICAL|HIGH|MEDIUM|LOW\",\"category\":\"<one of: $DREAM_CATEGORIES>\",\"verdict\":\"real|false-alarm|unknown\"}]}. verdict real = the finding was a true problem and was incorporated; false-alarm = it was wrong or irrelevant and was rejected as such. A rejection for being out of scope is NOT a false alarm. The outcome lines carry no text and match findings only by severity, so use unknown whenever the match is ambiguous or outcomes are unknown. Never quote the report, never name files, repositories or people: the category is the only description allowed."
+  local organizer_instructions="You are the organizer of a nightly review of audit reports. You get tallies of analyzer verdicts per engine and category, and the previous learnings. Reply with ONLY a JSON object: {\"entries\":[{\"engine\":\"<engine id>\",\"category\":\"<category>\",\"status\":\"ok|conflict\"}],\"proposals\":[{\"kind\":\"test|rule|review-line\",\"category\":\"<category>\"}]}. Use status conflict only for an engine and category whose tallies contradict the previous learnings and you cannot decide which holds. Propose a kind only for a category that keeps coming back: test = a regression test would catch it, rule = a mechanical check would, review-line = a human reviewer should look for it. Engines: $DREAM_ENGINES. Categories: $DREAM_CATEGORIES. Never write any other text."
+  : >"$DREAM_WORK/findings.tsv"
+  local unit_index=1 invalid_analyzer_replies=0 dropped_findings=0 analyzed=0 unit_json unit_body validated unit_engine unit_key call_rc
+  while [ "$unit_index" -le "$analyze_count" ]; do
+    unit_json="$(cat "$DREAM_WORK/unit.$unit_index.json")"
+    unit_engine="$(jq -r '.engine' <<<"$unit_json")"
+    unit_key="$(jq -r '.key' <<<"$unit_json")"
+    unit_body="$(printf 'DREAM-ANALYZER\nENGINE: %s\n' "$unit_engine"
+      jq -r 'if .outcomes == null then "OUTCOMES: unknown"
+             else ("OUTCOMES: \(.outcomes | length)"), (.outcomes[] | "OUTCOME \(.severity) \(.source) \(.status) \((.reason // "-") | tostring | gsub("[^A-Za-z0-9 ._,-]"; ""))") end' <<<"$unit_json"
+      printf 'REPORT:\n'
+      head -c 60000 "$(jq -r '.file' <<<"$unit_json")")"
+    dream_call analyzer "$analyzer_model" "$analyzer_instructions" "$unit_body"
+    call_rc=$?
+    [ "$call_rc" -ne 1 ] || dream_die "analyzer call failed (see $STDERR_LOG_FILE); no branch created"
+    analyzed=$((analyzed + 1))
+    validated=""
+    [ "$call_rc" -ne 0 ] || validated="$(jq -c --argjson cats "$categories_json" '
+      if (.findings | type) == "array" then
+        {total: (.findings | length),
+         ok: [.findings[] | select(type == "object" and (.severity | IN("CRITICAL", "HIGH", "MEDIUM", "LOW")) and (.category | IN($cats[])) and (.verdict | IN("real", "false-alarm", "unknown"))) | {category, verdict}]}
+      else empty end' <<<"$DREAM_REPLY" 2>/dev/null)"
+    if [ -z "$validated" ]; then
+      invalid_analyzer_replies=$((invalid_analyzer_replies + 1))
+    else
+      dropped_findings=$((dropped_findings + $(jq -r '.total - (.ok | length)' <<<"$validated")))
+      # The unit's own engine is used, whatever engine the analyzer wrote.
+      jq -r --arg engine "$unit_engine" --arg key "$unit_key" '.ok[] | [$engine, .category, .verdict, $key] | @tsv' <<<"$validated" >>"$DREAM_WORK/findings.tsv"
+    fi
+    unit_index=$((unit_index + 1))
+  done
+
+  local cost_total
+  [ -f "$DREAM_WORK/costs" ] || : >"$DREAM_WORK/costs"
+  dream_report() { # $1 = learning entries, $2 = conflicts, $3 = new proposals, $4 = dropped organizer items, $5 = quarantined lines
+    cost_total="$(jq -s 'add // 0' "$DREAM_WORK/costs" 2>/dev/null || echo 0)"
+    printf 'date: %s\nread_units: %s\nanalyzed: %s\nskipped_budget: %s\nunlinked_runs: %s\nfailed_runs: %s\nmissing_reports: %s\nreplaced_reports: %s\ninvalid_analyzer_replies: %s\ndropped_findings: %s\ndropped_organizer_items: %s\nquarantined_lines: %s\nlearning_entries: %s\nconflicts: %s\nproposals: %s\ncalls: %s\ncalls_without_cost: %s\ncost_usd: %s\n' \
+      "$date_arg" "$unit_count" "$analyzed" "$skipped_budget" "$unlinked_runs" "$failed_runs" "$missing_reports" "$replaced_reports" \
+      "$invalid_analyzer_replies" "$dropped_findings" "$4" "$5" "$1" "$2" "$3" "$DREAM_CALLS" "$DREAM_CALLS_WITHOUT_COST" "$(printf '%.4f' "$cost_total")"
+  }
+  if [ ! -s "$DREAM_WORK/findings.tsv" ]; then
+    atomic_write "$local_copy" "$(dream_report 0 0 0 0 0)" || dream_die "cannot write $local_copy"
+    echo "dream: nothing to learn for $date_arg (no usable finding), no branch"
+    return 0
+  fi
+
+  # --- Base: the newest dream branch not merged yet, else main, so the
+  # learnings of unmerged nights are not lost. Read with git show, never from
+  # the working tree. ---
+  local merge_ref="HEAD" base_ref
+  if git -C "$top" show-ref --verify --quiet refs/heads/main; then merge_ref="refs/heads/main"
+  elif git -C "$top" show-ref --verify --quiet refs/remotes/origin/main; then merge_ref="refs/remotes/origin/main"; fi
+  base_ref="$(git -C "$top" for-each-ref --sort=-refname --no-merged "$merge_ref" --format='%(refname)' 'refs/heads/dream/*' | head -n 1)"
+  [ -n "$base_ref" ] || base_ref="$merge_ref"
+  git -C "$top" rev-parse --verify --quiet "$base_ref^{commit}" >/dev/null || dream_die "no commit to build on in $top"
+  git -C "$top" show "$base_ref:dream/learnings.md" >"$DREAM_WORK/prev_learn.txt" 2>/dev/null || : >"$DREAM_WORK/prev_learn.txt"
+  git -C "$top" show "$base_ref:dream/proposals.md" >"$DREAM_WORK/prev_prop.txt" 2>/dev/null || : >"$DREAM_WORK/prev_prop.txt"
+  if [ -f "$dreams_dir/seen.json" ] && jq -e 'type == "object"' "$dreams_dir/seen.json" >/dev/null 2>&1; then
+    cp "$dreams_dir/seen.json" "$DREAM_WORK/seen.json"
+  else
+    printf '{}' >"$DREAM_WORK/seen.json"
+  fi
+  jq -R -n '[inputs | split("\t") | {engine: .[0], category: .[1], verdict: .[2], key: .[3]}]' <"$DREAM_WORK/findings.tsv" >"$DREAM_WORK/tallies.json" 2>/dev/null || dream_die "cannot read the findings"
+
+  # --- Organize ---
+  local organizer_body
+  organizer_body="$(printf 'DREAM-ORGANIZER\nTALLIES:\n'
+    jq -r 'group_by([.engine, .category])[] | "TALLY \(.[0].engine) \(.[0].category) real=\(map(select(.verdict == "real")) | length) false-alarm=\(map(select(.verdict == "false-alarm")) | length) unknown=\(map(select(.verdict == "unknown")) | length)"' "$DREAM_WORK/tallies.json"
+    printf 'PREVIOUS:\n'
+    grep -E '^- (claude[234]?|codex|gemini) \| [a-z-]+ \| real [0-9]+, false-alarm [0-9]+ \| as of [0-9-]+( \| CONFLICT)?$' "$DREAM_WORK/prev_learn.txt" 2>/dev/null)"
+  dream_call organizer "$organizer_model" "$organizer_instructions" "$organizer_body"
+  call_rc=$?
+  [ "$call_rc" -eq 0 ] || dream_die "organizer call failed or answered something unusable (see $STDERR_LOG_FILE); no branch created"
+  local organizer_json
+  organizer_json="$(jq -c --argjson cats "$categories_json" --argjson engines "$engines_json" '
+    if type == "object" then
+      ((.entries // []) | if type == "array" then . else [] end) as $entries
+      | ((.proposals // []) | if type == "array" then . else [] end) as $proposals
+      | {entries: [$entries[] | select(type == "object" and (.engine | IN($engines[])) and (.category | IN($cats[])) and (.status | IN("ok", "conflict"))) | {engine, category, status}],
+         proposals: [$proposals[] | select(type == "object" and (.kind | IN("test", "rule", "review-line")) and (.category | IN($cats[]))) | {kind, category}],
+         raw: (($entries | length) + ($proposals | length))}
+    else empty end' <<<"$DREAM_REPLY" 2>/dev/null)"
+  [ -n "$organizer_json" ] || dream_die "organizer answered an unusable shape; no branch created"
+
+  # --- Merge, entirely in jq, from templates and the script's own numbers ---
+  jq -n --arg today "$date_arg" --argjson cats "$categories_json" --argjson org "$organizer_json" \
+    --rawfile prev_learn "$DREAM_WORK/prev_learn.txt" --rawfile prev_prop "$DREAM_WORK/prev_prop.txt" \
+    --slurpfile tallies_file "$DREAM_WORK/tallies.json" --slurpfile seen_file "$DREAM_WORK/seen.json" '
+    ($tallies_file[0]) as $tallies
+    | ($seen_file[0]) as $seen
+    | def entry_re: "^- (?<engine>claude[234]?|codex|gemini) \\| (?<category>[a-z-]+) \\| real (?<real>[0-9]{1,4}), false-alarm (?<fa>[0-9]{1,4}) \\| as of (?<date>[0-9]{4}-[0-9]{2}-[0-9]{2})(?<conflict> \\| CONFLICT)?$";
+      def prop_re: "^- (?<kind>rule|test|review-line) \\| (?<category>[a-z-]+) \\| (?<text>.*) \\(seen in (?<n>[0-9]{1,4}) rounds\\)$";
+      def template($kind; $category):
+        if $kind == "test" then "Add a test that covers \($category) issues"
+        elif $kind == "rule" then "Add a mechanical check for \($category) issues"
+        else "REVIEW.md: Check \($category) before approving a plan" end;
+      def entry_line: "- \(.engine) | \(.category) | real \(.real), false-alarm \(.fa) | as of \(.date)" + (if .conflict then " | CONFLICT" else "" end);
+      def parse_learnings($text):
+        reduce ($text | split("\n"))[] as $line ({section: null, body: [], old: [], bad: []};
+          if $line == "" or ($line | test("^# ")) then .
+          elif ($line | test("^## Superseded [0-9]{4}-[0-9]{2}-[0-9]{2}$")) then .section = ($line | sub("^## Superseded "; ""))
+          elif ($line | test(entry_re)) and (($line | capture(entry_re)).category | IN($cats[])) then
+            ($line | capture(entry_re)) as $m
+            | {engine: $m.engine, category: $m.category, real: ($m.real | tonumber), fa: ($m.fa | tonumber), date: $m.date, conflict: ($m.conflict != null)} as $entry
+            | if .section == null then .body += [$entry] else .old += [$entry + {section: .section}] end
+          else .bad += [$line] end);
+      def parse_proposals($text):
+        reduce ($text | split("\n"))[] as $line ({items: [], bad: []};
+          if $line == "" or ($line | test("^# ")) then .
+          elif ($line | test(prop_re)) then
+            ($line | capture(prop_re)) as $m
+            | if ($m.category | IN($cats[])) and $m.text == template($m.kind; $m.category)
+              then .items += [{kind: $m.kind, category: $m.category, text: $m.text, n: ($m.n | tonumber)}] else .bad += [$line] end
+          else .bad += [$line] end);
+      parse_learnings($prev_learn) as $learn
+    | parse_proposals($prev_prop) as $props
+    | ($tallies | group_by([.engine, .category]) | map({engine: .[0].engine, category: .[0].category,
+         real: (map(select(.verdict == "real")) | length), fa: (map(select(.verdict == "false-alarm")) | length)})) as $tally
+    | ($learn.body | map([.engine, .category])) + ($tally | map([.engine, .category])) | unique as $keys
+    | [ $keys[] as $k
+        | ($learn.body | map(select(.engine == $k[0] and .category == $k[1])) | .[0]) as $prev
+        | ($tally | map(select(.engine == $k[0] and .category == $k[1])) | .[0]) as $now
+        | ($org.entries | map(select(.engine == $k[0] and .category == $k[1])) | .[0]) as $named
+        | (if $named != null then $named.status == "conflict" else ($prev.conflict // false) end) as $conflict
+        | ([($prev.real // 0) + ($now.real // 0), 9999] | min) as $real
+        | ([($prev.fa // 0) + ($now.fa // 0), 9999] | min) as $fa
+        | (($prev != null) and ($real != $prev.real or $fa != $prev.fa or $conflict != $prev.conflict)) as $changed
+        | if $prev == null and ($real + $fa) == 0 then empty
+          else {entry: {engine: $k[0], category: $k[1], real: $real, fa: $fa, conflict: $conflict,
+                        date: (if $prev == null or $changed then $today else $prev.date end)},
+                archived: (if $changed then $prev + {section: $today} else null end)} end
+      ] as $merged
+    | ($merged | map(.entry) | sort_by([.engine, .category])) as $body
+    | ($learn.old + ($merged | map(.archived | select(. != null)))) as $old
+    | (($seen | keys) + ($tallies | map(select(.verdict == "real" and .key != "-") | .category)) | unique) as $seen_categories
+    | ([ $seen_categories[] as $c
+         | {key: $c, value: ((($seen[$c] // []) + ($tallies | map(select(.verdict == "real" and .key != "-" and .category == $c) | .key))) | unique)} ] | from_entries) as $ledger
+    | ([ $org.proposals | unique[]
+         | select((($ledger[.category] // []) | length) >= 2)
+         | select(. as $p | ($props.items | map(select(.kind == $p.kind and .category == $p.category)) | length) == 0)
+         | {kind, category, text: template(.kind; .category), n: (($ledger[.category] // []) | length)} ]) as $new_props
+    | ($props.items + $new_props) as $all_props
+    | {learnings: (["# Dream learnings", ""] + ($body | map(entry_line))
+                   + ($old | group_by(.section) | map(["", "## Superseded \(.[0].section)"] + map(entry_line)) | add // [])
+                   | join("\n")),
+       proposals: (["# Dream proposals", ""] + ($all_props | map("- \(.kind) | \(.category) | \(.text) (seen in \(.n) rounds)")) | join("\n")),
+       quarantine: ($learn.bad + $props.bad),
+       ledger: $ledger,
+       entries: ($body | length), conflicts: ($body | map(select(.conflict)) | length), new_proposals: ($new_props | length),
+       dropped_organizer_items: ($org.raw - ($org.entries | length) - ($org.proposals | length))}' >"$DREAM_WORK/merged.json" 2>"$DREAM_WORK/merge.err" \
+    || dream_die "could not merge the learnings: $(head -c 300 "$DREAM_WORK/merge.err")"
+
+  # Anything not in the template shape goes to the private quarantine before
+  # anything is published; if that fails, nothing is published.
+  local quarantine_line quarantined_lines=0
+  while IFS= read -r quarantine_line; do
+    [ -n "$quarantine_line" ] || continue
+    quarantined_lines=$((quarantined_lines + 1))
+    grep -q -x -F -- "$quarantine_line" "$dreams_dir/quarantine.txt" 2>/dev/null \
+      || printf '%s\n' "$quarantine_line" >>"$dreams_dir/quarantine.txt" || dream_die "cannot write the quarantine file"
+  done < <(jq -r '.quarantine[]' "$DREAM_WORK/merged.json")
+
+  local report_text
+  report_text="$(dream_report "$(jq -r '.entries' "$DREAM_WORK/merged.json")" "$(jq -r '.conflicts' "$DREAM_WORK/merged.json")" \
+    "$(jq -r '.new_proposals' "$DREAM_WORK/merged.json")" "$(jq -r '.dropped_organizer_items' "$DREAM_WORK/merged.json")" "$quarantined_lines")"
+
+  # --- Publish: one commit in a detached worktree, branch created last ---
+  DREAM_WT="$(mktemp -d -t crosscheck-dream-wt.XXXXXX)" || dream_die "mktemp failed"
+  local git_safe=(-c core.hooksPath=/dev/null -c commit.gpgsign=false -c user.name=crosscheck-dream -c user.email=dream@localhost)
+  git -C "$top" "${git_safe[@]}" worktree add -q --detach "$DREAM_WT" "$base_ref" >/dev/null 2>&1 || dream_die "git worktree add failed"
+  mkdir -p "$DREAM_WT/dream"
+  jq -r '.learnings' "$DREAM_WORK/merged.json" >"$DREAM_WT/dream/learnings.md"
+  jq -r '.proposals' "$DREAM_WORK/merged.json" >"$DREAM_WT/dream/proposals.md"
+  printf '%s\n' "$report_text" >"$DREAM_WT/dream/report-$date_arg.md"
+  git -C "$DREAM_WT" "${git_safe[@]}" add dream >/dev/null 2>&1 \
+    && git -C "$DREAM_WT" "${git_safe[@]}" commit -q -m "dream: $date_arg" >/dev/null 2>&1 || dream_die "git commit failed"
+  git -C "$top" branch "$branch_name" "$(git -C "$DREAM_WT" rev-parse HEAD)" || dream_die "could not create $branch_name"
+
+  # Private extras, after the branch exists: the local copy (units listed here
+  # only) and the ledger of rounds that feeds the repeat rule across nights.
+  atomic_write "$local_copy" "$report_text
+$(jq -r '"unit: \(.engine) \(.key)"' "$DREAM_WORK"/unit.[0-9]*.json 2>/dev/null)" || log "dream: could not write $local_copy"
+  atomic_write "$dreams_dir/seen.json" "$(jq -c '.ledger' "$DREAM_WORK/merged.json")" || log "dream: could not write the ledger"
+  echo "dream: created $branch_name on top of ${base_ref#refs/heads/}"
+  return 0
 }
 
 # --- hook entry point: PreToolUse/ExitPlanMode (the gate) and
@@ -5613,6 +6172,11 @@ case "${1:-}" in
   --stats)
     shift
     cmd_stats "$@"
+    exit $?
+    ;;
+  --dream)
+    shift
+    cmd_dream "$@"
     exit $?
     ;;
 esac

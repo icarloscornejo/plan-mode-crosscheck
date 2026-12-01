@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-3.15.0-0071e3">
+  <img alt="Version" src="https://img.shields.io/badge/version-3.16.0-0071e3">
   <img alt="Claude Code" src="https://img.shields.io/badge/Claude%20Code-plugin-D97757?logo=anthropic&logoColor=white">
   <img alt="Engines" src="https://img.shields.io/badge/engines-Claude%20%7C%20Codex%20%7C%20Gemini-1d1d1f">
   <img alt="Read-only" src="https://img.shields.io/badge/auditors-read--only-5FA04E">
@@ -139,7 +139,8 @@ folder. `/crosscheck` keeps working. See
 ## Learn more
 
 - [How it works](docs/how-it-works.md): the hook and skills, failure handling,
-  review rounds, scoped rounds and their measurements, and why it audits the
+  review rounds, scoped rounds and their measurements, the nightly dream
+  (`crosscheck --dream`, with a launchd example), and why it audits the
   finished plan.
 - [Configuration and reference](docs/configuration.md): saved config,
   environment variables, where logs live, privacy, metrics, the kill switch
