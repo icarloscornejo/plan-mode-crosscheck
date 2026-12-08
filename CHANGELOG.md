@@ -2,6 +2,29 @@
 
 All notable changes to Plan Mode Crosscheck. Follows SemVer.
 
+## 3.16.1
+
+The nightly dream learns from real days, and says why audits failed.
+
+- **Codex out of quota is skipped.** A usage limit that names its reset time
+  stops later Codex runs until then, with no failed run recorded (delete
+  `state/codex-skip-until` to try sooner). These were almost every
+  `failed_runs` of the first seven nights.
+- **Failure causes in the report.** `failed_run: <engine> <cause> <count>`,
+  plus the engine's own error in the private local report. A failed dream call
+  writes `dream_error` there.
+- **Outcomes join research audits.** A `findings` line that matches no run
+  hash joins the latest run of its repo in the hour before it, so confirmed
+  and rejected findings now reach the learnings. Reports with no outcome are
+  not analyzed.
+- **Concrete proposals.** The private local report lists the file and exact
+  change for each confirmed or reverted finding that names one. The branch
+  still holds no model text.
+- **No empty branches.** A day with no confirmed or reverted finding creates
+  no branch.
+- **Selftest.** The "no timeout" checks no longer assume `/usr/bin` has none:
+  macOS now ships `/usr/bin/timeout`.
+
 ## 3.16.0
 
 A nightly dream: crosscheck learns from its own audits.

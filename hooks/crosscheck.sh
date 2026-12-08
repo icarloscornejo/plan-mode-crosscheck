@@ -601,13 +601,24 @@ clock_of_epoch() {
 }
 
 GEMINI_SKIP_FILE="$STATE_DIR/gemini-skip-until"
+CODEX_SKIP_FILE="$STATE_DIR/codex-skip-until"
 
-# Prints the epoch Gemini is skipped until and returns 0 while it is in the
-# future; returns 1 otherwise. A missing, expired or malformed file means "not
-# skipped" and is left alone (the next quota error overwrites it).
-gemini_skip_until() {
+# Quota: codex says "try again at Dec 10th, 2026 2:11 AM". Prints that moment
+# as an epoch (BSD date, then GNU); prints nothing when $1 names no time.
+codex_reset_epoch() {
+  local matched
+  matched="$(grep -o -E -m 1 'try again at [A-Z][a-z]{2} [0-9]{1,2}(st|nd|rd|th), [0-9]{4} [0-9]{1,2}:[0-9]{2} [AP]M' <<<"$1" | sed -E 's/^try again at //; s/([0-9])(st|nd|rd|th),/\1,/')"
+  [ -n "$matched" ] || return 0
+  LC_ALL=C date -j -f '%b %d, %Y %I:%M %p' "$matched" +%s 2>/dev/null || LC_ALL=C date -d "$matched" +%s 2>/dev/null
+}
+
+# Prints the epoch an engine is skipped until ($1 = its skip file) and returns
+# 0 while it is in the future; returns 1 otherwise. A missing, expired or
+# malformed file means "not skipped" and is left alone (the next quota error
+# overwrites it).
+skip_until() {
   local until_epoch
-  until_epoch="$(cat "$GEMINI_SKIP_FILE" 2>/dev/null)"
+  until_epoch="$(cat "$1" 2>/dev/null)"
   [[ "$until_epoch" =~ ^[0-9]{1,10}$ ]] || return 1
   [ $(( 10#$until_epoch )) -gt "$(date +%s)" ] || return 1
   printf '%s' "$((10#$until_epoch))"
@@ -1589,12 +1600,17 @@ cmd_run() {
   # Setup (gemini only), before run_started like every other setup step, so a
   # failure here is a setup failure (no run line, agy never invoked): the
   # per-run 0700 directory, the nonce and the 0600 task file agy will read.
-  local gemini_dir="" gemini_task="" gemini_nonce=""
+  local gemini_dir="" gemini_task="" gemini_nonce="" skip_epoch skip_text
+  if [ "$engine" = "codex" ] && skip_epoch="$(skip_until "$CODEX_SKIP_FILE")"; then
+    skip_text="codex skipped until $(date -r "$skip_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null || date -d "@$skip_epoch" '+%Y-%m-%d %H:%M') (quota)"
+    log "run ($mode) engine=$skip_text"
+    echo "crosscheck --run: $skip_text. Delete $CODEX_SKIP_FILE to try now." >&2
+    return 1
+  fi
   if [ "$engine" = "gemini" ]; then
     # A quota error earlier marked Gemini skipped: no agy call, no run line (a
     # skip is not a failed audit), the same message every round until then.
-    local skip_epoch
-    if skip_epoch="$(gemini_skip_until)"; then
+    if skip_epoch="$(skip_until "$GEMINI_SKIP_FILE")"; then
       log "run ($mode) engine=gemini skipped until $(clock_of_epoch "$skip_epoch") (quota)"
       echo "crosscheck --run: gemini skipped until $(clock_of_epoch "$skip_epoch") (quota)" >&2
       return 1
@@ -1801,9 +1817,16 @@ cmd_run() {
   # Everything past this point is a genuine Codex-side outcome: setup already
   # succeeded, so rc and auth_status are meaningful and safe to report.
   if [ $rc -ne 0 ] || [ ! -s "$json_file" ]; then
-    local codex_error codex_clean
+    local codex_error codex_clean codex_reset
     codex_error="$(codex_stream_error "$json_file")"
     if codex_clean="$(model_unavailable_line "$engine_model" "$codex_error")"; then codex_error="$codex_clean"; fi
+    # A usage limit that names its reset time skips Codex until then, so the
+    # next audits do not fail the same way each time.
+    codex_reset="$(codex_reset_epoch "$codex_error")"
+    if [ -n "$codex_reset" ]; then
+      mkdir -p "$STATE_DIR" 2>/dev/null
+      printf '%s\n' "$codex_reset" >"$CODEX_SKIP_FILE" 2>/dev/null
+    fi
     log "run ($mode) failed rc=$rc auth=$(auth_status) error=${codex_error:-none}"
     echo "crosscheck --run: codex exec failed (rc=$rc, auth=$(auth_status)).${codex_error:+ Codex said: $codex_error} See $STDERR_LOG_FILE." >&2
     record_failed_run "$mode" codex "$engine_model" "$engine_effort" "$hash" "$round" "$run_started" "$rc" "${codex_error:-codex exec exited $rc}" "$(codex_usage_json "$json_file")" "$scope"
@@ -3145,9 +3168,24 @@ AGY_STUB_EOF
   # 18. Neither `timeout` nor `gtimeout` on PATH -> setup failure before Codex
   #     ever runs, not the misleading "codex exec failed" the original bug
   #     produced for the same root cause (missing dependency, not Codex).
+  # A directory that holds one of them can be a system one (macOS ships
+  # /usr/bin/timeout), so it is mirrored without those two instead of dropped.
+  path_without_timeouts() {
+    local dir out="" mirror index=0 IFS=':'
+    for dir in $PATH; do
+      if [ -e "$dir/timeout" ] || [ -e "$dir/gtimeout" ]; then
+        index=$((index + 1)); mirror="$tmp_home/no-timeouts/$index"
+        mkdir -p "$mirror"
+        ln -s "$dir"/* "$mirror/" 2>/dev/null
+        rm -f "$mirror/timeout" "$mirror/gtimeout"
+        dir="$mirror"
+      fi
+      out="${out:+$out:}$dir"
+    done
+    printf '%s' "$out"
+  }
   local path_no_timeouts
-  path_no_timeouts="$(strip_cmd_dir timeout "$PATH")"
-  path_no_timeouts="$(strip_cmd_dir gtimeout "$path_no_timeouts")"
+  path_no_timeouts="$(path_without_timeouts)"
   : >"$capture_file"
   out="$(HOME="$tmp_home" PATH="$stub_bin:$path_no_timeouts" "$run" --run --mode plan-review --prompt-file "$prompt_file" --hash "hash-no-timeout" 2>&1 >/dev/null)"
   rc=$?
@@ -4970,6 +5008,10 @@ case "$(cat "$d/codex.mode" 2>/dev/null)" in
     jq -nc --arg m "$text" '{type:"error",message:$m}'
     jq -nc --arg m "$text" '{type:"turn.failed",error:{message:$m}}'
     exit 1 ;;
+  usagereset)
+    text="You've hit your usage limit. Visit the settings page or try again at Dec 10th, 2036 2:11 AM."
+    jq -nc --arg m "$text" '{type:"turn.failed",error:{message:$m}}'
+    exit 1 ;;
   *)
     jq -nc '{type:"item.completed",item:{type:"agent_message",text:"OK"}}'
     jq -nc '{type:"turn.completed",usage:{input_tokens:3,output_tokens:2,cached_input_tokens:0}}' ;;
@@ -5029,7 +5071,7 @@ MM_CLAUDE_EOF
   mkdir -p "$mm_gt_dir"
   printf '#!/usr/bin/env bash\nshift\nexec "$@"\n' >"$mm_gt_dir/gtimeout"
   chmod +x "$mm_gt_dir/gtimeout"
-  mm_out="$(env "${mm_envv[@]}" PATH="$mm_bin:$mm_gt_dir:$(strip_cmd_dir timeout "$(strip_cmd_dir gtimeout "$PATH")")" "$run" --config models gemini 2>/dev/null </dev/null | head -n 1)"
+  mm_out="$(env "${mm_envv[@]}" PATH="$mm_bin:$mm_gt_dir:$path_no_timeouts" "$run" --config models gemini 2>/dev/null </dev/null | head -n 1)"
   check "models works with only gtimeout on PATH" "$mm_out" "gemini-4-neon"
 
   # The default sentinel: saved as given, no model flag passed to the engine.
@@ -5092,6 +5134,17 @@ MM_CLAUDE_EOF
   printf 'usage' >"$mm_dir/codex.mode"; printf 'fail' >"$mm_dir/claude.mode"
   mm_out="$(mm --run --engine codex --mode plan-review --prompt-file "$mm_prompt" 2>&1 >/dev/null </dev/null)"
   check "audit codex: a usage limit stays raw and is not called a model problem" "$(printf '%s' "$mm_out" | grep -c -i 'usage limit')/$(printf '%s' "$mm_out" | grep -c 'not available for this account')" "1/0"
+  check "codex quota: a limit with no reset time sets no skip" "$([ -e "$mm_root/state/codex-skip-until" ] && echo yes || echo no)" "no"
+  local cx_runs cx_calls
+  printf 'usagereset' >"$mm_dir/codex.mode"
+  mm --run --engine codex --mode plan-review --prompt-file "$mm_prompt" >/dev/null 2>&1 </dev/null
+  check "codex quota: a limit with a reset time writes the skip file" "$(grep -c -E '^[0-9]{10}$' "$mm_root/state/codex-skip-until" 2>/dev/null)" "1"
+  cx_runs="$(grep -c '"type":"run"' "$mm_root/metrics.jsonl")"; cx_calls="$(grep -c . "$mm_dir/codex.args")"
+  mm_out="$(mm --run --engine codex --mode plan-review --prompt-file "$mm_prompt" 2>&1 >/dev/null </dev/null)"
+  check "codex quota: the next run says skipped until the reset day" "$(printf '%s' "$mm_out" | grep -c -F 'codex skipped until 2036-12-10 02:11 (quota)')" "1"
+  check "codex quota: a skip never calls codex and leaves no failed run" "$(grep -c . "$mm_dir/codex.args")/$(grep -c '"type":"run"' "$mm_root/metrics.jsonl")" "$cx_calls/$cx_runs"
+  rm -f "$mm_root/state/codex-skip-until"
+  printf 'usage' >"$mm_dir/codex.mode"
   mm_out="$(mm --run --engine claude --mode plan-review --prompt-file "$mm_prompt" 2>&1 >/dev/null </dev/null)"
   check "audit claude: an auth failure stays raw" "$(printf '%s' "$mm_out" | grep -c 'not available for this account')" "0"
   printf 'ok' >"$mm_dir/codex.mode"; printf 'ok' >"$mm_dir/claude.mode"; printf 'ok' >"$mm_dir/agy.mode"
@@ -5186,8 +5239,8 @@ MM_CLAUDE_EOF
   check "CHANGELOG has a 3.10.0 entry that mentions agy" "$(awk '/^## 3\.10\.0/{f=1; next} /^## /{f=0} f' "$changelog_md" 2>/dev/null | grep -c -F 'agy' | awk '{print ($1 > 0) ? "yes" : "no"}')" "yes"
   check "how-it-works says shell is denied for Gemini" "$(tr -s '[:space:]' ' ' <"$(dirname "$run")/../docs/how-it-works.md" 2>/dev/null | grep -q -F 'denies every shell command' && echo yes || echo no)" "yes"
   check "plugin.json version equals the CHANGELOG top entry" "$(jq -r '.version' "$plugin_json" 2>/dev/null)" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')"
-  check "the CHANGELOG top entry is 3.16.0" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.16.0"
-  check "the README badge says 3.16.0" "$(grep -c -F 'badge/version-3.16.0-' "$readme_md" 2>/dev/null)" "1"
+  check "the CHANGELOG top entry is 3.16.1" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.16.1"
+  check "the README badge says 3.16.1" "$(grep -c -F 'badge/version-3.16.1-' "$readme_md" 2>/dev/null)" "1"
   # 55. Context bundle (`--bundle`): the files and symbols a plan names, cut to
   #     the relevant lines, inside the git root and nothing else.
   local bundle_state="$tmp_home/bundle-state" bundle_repo="$tmp_home/bundle-repo" bundle_plan="$tmp_home/bundle-plan.md" bundle_out bundle_index
@@ -5469,6 +5522,7 @@ MM_CLAUDE_EOF
     dr_findings_line aaa111 1 '[{"severity":"HIGH","source":"claude","status":"incorporated","reason":null},{"severity":"HIGH","source":"codex","status":"rejected","reason":"out of scope"},{"severity":"MEDIUM","source":"ambos","status":"incorporated","reason":null},{"severity":"LOW","source":"claude2","status":"incorporated","reason":null}]'
     dr_findings_line bbb222 2 '[{"severity":"MEDIUM","source":"claude","status":"incorporated","reason":null}]'
     dr_run_line claude plan-review ggg777 1 state/reports/r7.md 2026-05-11 success
+    dr_findings_line ggg777 1 '[{"severity":"HIGH","source":"claude","status":"incorporated","reason":null}]'
   } >"$dr_root/metrics.jsonl"
   printf 'REPORT r5 was replaced by another run\n' >"$dr_root/state/reports/r5.md"
   {
@@ -5512,7 +5566,7 @@ MM_CLAUDE_EOF
   dr_before="$(dr_tree)"
   dr_out="$(dr --date 2026-05-10 --dry-run --max-calls 3 2>&1)"; dr_rc=$?
   check "dream --dry-run exits 0" "$dr_rc" "0"
-  check "dream --dry-run lists units, budget and skips" "$(printf '%s' "$dr_out" | grep -c -x -e 'units: 4' -e 'to_analyze: 2' -e 'skipped_budget: 2' -e 'unlinked_runs: 1' -e 'failed_runs: 1' -e 'missing_reports: 1' -e 'replaced_reports: 1')" "7"
+  check "dream --dry-run lists units, budget and skips" "$(printf '%s' "$dr_out" | grep -c -x -e 'units: 4' -e 'to_analyze: 2' -e 'skipped_budget: 1' -e 'no_outcomes: 1' -e 'unlinked_runs: 1' -e 'failed_runs: 1' -e 'missing_reports: 1' -e 'replaced_reports: 1')" "8"
   check "dream --dry-run makes no model call" "$(dr_calls)" "0"
   check "dream --dry-run leaves the state tree unchanged" "$(dr_tree)" "$dr_before"
   dr --date 2026-13-45 >/dev/null 2>&1; check "dream rejects a bad --date (exit 2)" "$?" "2"
@@ -5524,7 +5578,7 @@ MM_CLAUDE_EOF
   printf 'plain' >"$dr_stub/analyzer.mode"
   dr --date 2026-05-10 >/dev/null 2>&1; dr_rc=$?
   check "dream with no valid analyzer reply exits 0" "$dr_rc" "0"
-  check "dream with no valid analyzer reply makes no organizer call and no branch" "$(dr_calls)/$(cd "$dr_repo" && git branch --list 'dream/*' | wc -l | tr -d ' ')" "4/0"
+  check "dream with no valid analyzer reply makes no organizer call and no branch" "$(dr_calls)/$(cd "$dr_repo" && git branch --list 'dream/*' | wc -l | tr -d ' ')" "3/0"
   # A billed error with exit 0 is fatal and leaves nothing behind.
   printf 'iserror' >"$dr_stub/analyzer.mode"
   dr --date 2026-05-10 >/dev/null 2>&1; dr_rc=$?
@@ -5536,11 +5590,11 @@ MM_CLAUDE_EOF
   # Night 1.
   dr_out="$(dr --date 2026-05-10 2>&1)"; dr_rc=$?
   check "dream night 1 exits 0 (fenced analyzer JSON accepted)" "$dr_rc" "0"
-  check "dream makes one analyzer call per unit and one organizer call" "$(dr_calls)" "5"
+  check "dream makes one analyzer call per unit and one organizer call" "$(dr_calls)" "4"
   check "dream argv: --safe-mode, an EMPTY --tools argument, cheap model and low effort" "$(awk '/^--safe-mode$/{s=1} prev=="--tools" && $0==""{t=1} prev=="--model" && $0=="haiku"{m=1} prev=="--effort" && $0=="low"{e=1} {prev=$0} END{print s+t+m+e}' "$dr_stub/argv.log")" "4"
   check "dream organizer runs on its own model" "$(grep -c -x 'sonnet' "$dr_stub/argv.log")" "1"
   check "a unit's prompt holds only its own engine's outcomes" "$(for f in "$dr_stub"/stdin.*; do grep -q '^ENGINE: claude$' "$f" && grep -q 'REPORT r1 body' "$f" && { grep -c -E '^OUTCOME (HIGH claude incorporated|MEDIUM ambos incorporated)' "$f"; grep -c -E '^OUTCOME (HIGH codex|LOW claude2)' "$f"; }; done | tr '\n' ' ')" "2 0 "
-  check "a run with no findings line gets outcomes unknown" "$(grep -l 'OUTCOMES: unknown' "$dr_stub"/stdin.* | wc -l | tr -d ' ')" "1"
+  check "a run with no recorded outcome makes no analyzer call" "$(grep -l '^ENGINE: gemini$' "$dr_stub"/stdin.* | wc -l | tr -d ' ')" "0"
   check "dream never writes to metrics.jsonl" "$(cksum <"$dr_root/metrics.jsonl")" "$dr_metrics_sum"
   check "the branch dream/2026-05-10 exists with exactly one commit on top of main" "$(cd "$dr_repo" && git rev-list --count main..dream/2026-05-10)/$(cd "$dr_repo" && git rev-parse dream/2026-05-10^)" "1/$dr_main_head"
   check "the checked-out branch, index and working tree are untouched" "$(cd "$dr_repo" && git branch --show-current)/$(cd "$dr_repo" && git status --porcelain | cksum)" "feature/$(printf '%s\n' "$dr_repo_status" | cksum)"
@@ -5550,24 +5604,24 @@ MM_CLAUDE_EOF
   dr_learn="$(cd "$dr_repo" && git show dream/2026-05-10:dream/learnings.md)"
   dr_prop="$(cd "$dr_repo" && git show dream/2026-05-10:dream/proposals.md)"
   dr_rep="$(cd "$dr_repo" && git show dream/2026-05-10:dream/report-2026-05-10.md)"
-  check "learnings: the script sums the counts and ignores the organizer's numbers" "$(printf '%s' "$dr_learn" | grep -c -x -e '- claude | test-coverage | real 2, false-alarm 0 | as of 2026-05-10' -e '- gemini | test-coverage | real 1, false-alarm 0 | as of 2026-05-10')" "2"
+  check "learnings: the script sums the counts and ignores the organizer's numbers" "$(printf '%s' "$dr_learn" | grep -c -x -e '- claude | test-coverage | real 2, false-alarm 0 | as of 2026-05-10')" "1"
   check "learnings: CONFLICT is kept in the fixed shape" "$(printf '%s' "$dr_learn" | grep -c -x -e '- codex | test-coverage | real 1, false-alarm 0 | as of 2026-05-10 | CONFLICT')" "1"
   check "learnings: an entry the organizer left out is carried forward with its date" "$(printf '%s' "$dr_learn" | grep -c -x -e '- codex | security | real 2, false-alarm 0 | as of 2026-05-01')" "1"
   check "proposals: a category seen in 2 rounds becomes a rule and a REVIEW.md line" "$(printf '%s' "$dr_prop" | grep -c -e 'Add a mechanical check for test-coverage issues (seen in 2 rounds)' -e 'REVIEW.md: Check test-coverage before approving a plan (seen in 2 rounds)')" "2"
   check "proposals: one round, an invented kind or a made-up category are dropped" "$(printf '%s' "$dr_prop" | grep -c -e security -e bogus -e Acme)" "0"
-  check "branch report holds fixed labels, counts and the summed cost" "$(printf '%s' "$dr_rep" | grep -c -x -e 'read_units: 4' -e 'analyzed: 4' -e 'calls: 5' -e 'cost_usd: 0.0500' -e 'proposals: 2' -e 'conflicts: 1')" "6"
+  check "branch report holds fixed labels, counts and the summed cost" "$(printf '%s' "$dr_rep" | grep -c -x -e 'read_units: 4' -e 'analyzed: 3' -e 'calls: 4' -e 'cost_usd: 0.0400' -e 'proposals: 2' -e 'conflicts: 1')" "6"
   check "no private text reaches git: files, commit message or branch name" "$(cd "$dr_repo" && { git show dream/2026-05-10:dream/learnings.md dream/2026-05-10:dream/proposals.md dream/2026-05-10:dream/report-2026-05-10.md; git log -1 --format=%B dream/2026-05-10; git branch --list 'dream/*'; } | grep -c -i -e AcmeSecretRepo -e secretrepo -e '/etc/passwd' -e PRIVATEMARK -e 'Acme')" "0"
   check "a base line that does not fit the template goes to the private quarantine" "$(grep -c PRIVATEMARK "$dr_root/dreams/quarantine.txt" 2>/dev/null)" "2"
   check "the local report copy exists with counts only" "$(grep -c -x 'read_units: 4' "$dr_root/dreams/2026-05-10.md" 2>/dev/null)" "1"
 
   # Rerun: nothing to do, no model call, the local copy is repaired only outside dry-run.
   dr --date 2026-05-10 >/dev/null 2>&1; dr_rc=$?
-  check "dream rerun for an existing branch exits 0 with no new call" "$dr_rc/$(dr_calls)" "0/5"
+  check "dream rerun for an existing branch exits 0 with no new call" "$dr_rc/$(dr_calls)" "0/4"
   rm -f "$dr_root/dreams/2026-05-10.md"
   dr --date 2026-05-10 --dry-run >/dev/null 2>&1
   check "dry-run does not repair the local copy" "$([ -e "$dr_root/dreams/2026-05-10.md" ] && echo yes || echo no)" "no"
   dr --date 2026-05-10 >/dev/null 2>&1
-  check "a rerun rebuilds the local copy from the branch report, still no call" "$(grep -c -x 'read_units: 4' "$dr_root/dreams/2026-05-10.md" 2>/dev/null)/$(dr_calls)" "1/5"
+  check "a rerun rebuilds the local copy from the branch report, still no call" "$(grep -c -x 'read_units: 4' "$dr_root/dreams/2026-05-10.md" 2>/dev/null)/$(dr_calls)" "1/4"
 
   # Night 2 builds on the unmerged night 1 branch.
   dr --date 2026-05-11 >/dev/null 2>&1; dr_rc=$?
@@ -5580,6 +5634,60 @@ MM_CLAUDE_EOF
   check "night 2: a proposal is never added twice when its count changes" "$(printf '%s' "$dr_prop" | grep -c 'Add a mechanical check for test-coverage')" "1"
   check "night 2: archived lines sit under one dated Superseded heading" "$(printf '%s' "$dr_learn" | grep -c -x '## Superseded 2026-05-11')" "1"
   check "the main branch never moved" "$(cd "$dr_repo" && git rev-parse main)" "$dr_main_head"
+
+  # 57. The real shape of a day: research runs with no hash, and findings
+  #     recorded minutes later under a hash no run carries.
+  local d2_root="$tmp_home/dream2-state" d2_repo="$tmp_home/dream2-repo" d2_noon d2_local
+  d2() { HOME="$tmp_home" CROSSCHECK_STATE_DIR="$d2_root" DREAM_STUB_DIR="$dr_stub" PATH="$dr_stub:$PATH" "$run" --dream --repo "$d2_repo" "$@" </dev/null; }
+  d2_run() { # date engine repo offset report status error
+    jq -nc --argjson ts $(( $(dr_epoch "$1") + $4 )) --arg engine "$2" --arg repo "$3" --arg report "$5" --arg status "$6" --arg error "$7" \
+      --arg sha "$(shasum -a 256 "$d2_root/$5" 2>/dev/null | cut -d' ' -f1)" \
+      '{type:"run",ts:$ts,mode:"research",engine:$engine,round:1,hash:null,repo:$repo,status:$status}
+       + (if $report == "" then {error:$error} else {report:$report,report_sha256:$sha} end)'
+  }
+  d2_findings() { # date repo offset source status reason
+    jq -nc --argjson ts $(( $(dr_epoch "$1") + $3 )) --arg repo "$2" --arg source "$4" --arg status "$5" --arg reason "$6" \
+      '{type:"findings",ts:$ts,hash:"a19",round:1,repo:$repo,outcomes:[{severity:"HIGH",source:$source,status:$status,reason:$reason}]}'
+  }
+  mkdir -p "$d2_root/state/reports"
+  printf 'HIGH: load() in src/app.py crashes on None\n' >"$d2_root/state/reports/a.md"
+  printf 'LOW: nothing\n' >"$d2_root/state/reports/b.md"
+  {
+    d2_run 2026-06-01 codex proj 0 state/reports/a.md success ""
+    d2_findings 2026-06-01 proj 300 codex incorporated ""
+    d2_run 2026-06-01 claude other 0 state/reports/b.md success ""
+    d2_run 2026-06-01 codex other 10 "" failed "You've hit your usage limit. try again at Dec 10th"
+    d2_run 2026-06-01 gemini other 20 "" failed "empty response (denied: read_file; agy gave no path)"
+    d2_run 2026-06-02 claude other 0 state/reports/b.md success ""
+    d2_findings 2026-06-02 other 7200 claude incorporated ""
+    d2_run 2026-06-03 codex proj 0 state/reports/a.md success ""
+    d2_findings 2026-06-03 proj 300 codex rejected "out of scope"
+  } >"$d2_root/metrics.jsonl"
+  mkdir -p "$d2_repo"
+  (cd "$d2_repo" && git init -q -b main . && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m base) >/dev/null 2>&1
+  d2_branches() { (cd "$d2_repo" && git branch --list 'dream/*' | wc -l | tr -d ' '); }
+  printf 'ok' >"$dr_stub/analyzer.mode"
+  printf '%s' '{"findings":[{"severity":"HIGH","category":"error-handling","verdict":"real","file":"src/app.py","change":"return early in load()\nwhen the input is None"}]}' >"$dr_stub/analyzer.reply"
+  printf '%s' '{"entries":[],"proposals":[]}' >"$dr_stub/organizer.reply"
+  : >"$dr_stub/argv.log"
+  d2 --date 2026-06-01 >/dev/null 2>&1; dr_rc=$?
+  d2_local="$d2_root/dreams/2026-06-01.md"
+  check "confirmed finding: the research run joins its findings by repo and time" "$dr_rc/$(dr_calls)/$(d2_branches)" "0/2/1"
+  check "confirmed finding: the branch holds the learning" "$(cd "$d2_repo" && git show dream/2026-06-01:dream/learnings.md | grep -c -x -e '- codex | error-handling | real 1, false-alarm 0 | as of 2026-06-01')" "1"
+  check "confirmed finding: the local report proposes the file and the exact change" "$(grep -c -x -F 'proposal: real | src/app.py | return early in load() when the input is None' "$d2_local")" "1"
+  check "failed runs: the branch report names each cause" "$(cd "$d2_repo" && git show dream/2026-06-01:dream/report-2026-06-01.md | grep -c -x -e 'failed_runs: 2' -e 'failed_run: codex quota 1' -e 'failed_run: gemini access-denied 1')" "3"
+  check "failed runs: the local report keeps the engine's own error" "$(grep -c -F 'failed_error: gemini empty response (denied: read_file; agy gave no path)' "$d2_local")" "1"
+  check "no model or engine text reaches git" "$(cd "$d2_repo" && git log -p dream/2026-06-01 | grep -c -e 'src/app.py' -e 'return early' -e 'agy gave')" "0"
+  : >"$dr_stub/argv.log"
+  d2 --date 2026-06-02 >/dev/null 2>&1; dr_rc=$?
+  check "nothing applicable (findings too late to join): no call and no branch" "$dr_rc/$(dr_calls)/$(d2_branches)" "0/0/1"
+  check "nothing applicable: the local report still says why" "$(grep -c -x 'no_outcomes: 1' "$d2_root/dreams/2026-06-02.md" 2>/dev/null)" "1"
+  printf '%s' '{"findings":[{"severity":"HIGH","category":"scope-creep","verdict":"unknown"}]}' >"$dr_stub/analyzer.reply"
+  d2 --date 2026-06-03 >/dev/null 2>&1; dr_rc=$?
+  check "nothing applicable (only unknown verdicts): no organizer call and no branch" "$dr_rc/$(dr_calls)/$(d2_branches)" "0/1/1"
+  printf 'iserror' >"$dr_stub/analyzer.mode"
+  d2 --date 2026-06-03 >/dev/null 2>&1; dr_rc=$?
+  check "a failed analyzer call writes its cause to the local report" "$dr_rc/$(grep -c -x 'dream_error: analyzer quota rate limited' "$d2_root/dreams/2026-06-03.md" 2>/dev/null)/$(d2_branches)" "1/1/1"
 
   check "selftest never reached an unstubbed agy" "$([ -s "$agy_sentinel_log" ] && cat "$agy_sentinel_log" || echo empty)" "empty"
 
@@ -5650,6 +5758,22 @@ dream_date_ok() {
 DREAM_REPLY=""
 DREAM_CALLS=0
 DREAM_CALLS_WITHOUT_COST=0
+DREAM_ERROR=""
+
+# One closed-vocabulary word for an engine's error text, safe to commit.
+dream_cause() {
+  local text
+  text="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "$text" in
+    *"usage limit"*|*quota*|*"rate limit"*|*429*|*resource_exhausted*) echo quota ;;
+    *denied*) echo access-denied ;;
+    *timeout*|*"timed out"*) echo timeout ;;
+    *auth*|*login*|*401*) echo auth ;;
+    *"not available for this account"*) echo model ;;
+    *) echo other ;;
+  esac
+}
+
 dream_call() {
   local role="$1" model="$2" instructions="$3" body="$4" out_file result_json call_rc cost
   out_file="$DREAM_WORK/call.out"
@@ -5668,7 +5792,10 @@ dream_call() {
   else
     DREAM_CALLS_WITHOUT_COST=$((DREAM_CALLS_WITHOUT_COST + 1))
   fi
+  DREAM_ERROR="$(jq -j '.result // "" | tostring | gsub("[\n\r]+"; " ")' <<<"${result_json:-null}" 2>/dev/null | head -c 300)"
   if [ "$call_rc" -ne 0 ]; then
+    [ "$call_rc" -ne 124 ] || DREAM_ERROR="timeout"
+    DREAM_ERROR="${DREAM_ERROR:-claude exited $call_rc}"
     log "dream $role call failed rc=$call_rc"
     return 1
   fi
@@ -5735,36 +5862,59 @@ cmd_dream() {
   day_start="$(dream_day_start "$date_arg")"
   day_end="$(dream_day_start "$(dream_next_date "$date_arg")")"
 
-  # --- Units: one per published report of the day, with the outcomes of its
-  # round that name its engine. Outcomes belong to the round, not to a report,
-  # and carry no text, so they are used only when exactly one findings line
-  # exists for the run's hash, round and repo; otherwise they are unknown. ---
+  # --- Units: one per published report of the day, with the outcomes that name
+  # its engine. Outcomes carry no text. They join a run by hash, round and repo
+  # when exactly one findings line matches. Most audits are research runs with
+  # no hash (and the findings line then carries a made-up one), so a findings
+  # line that matches no run joins, per engine, the latest run of its repo in
+  # the hour before it and after the repo's previous findings line. ---
   : >"$DREAM_WORK/candidates.jsonl"
   if [ -n "$canon_root" ] && [ -f "$METRICS_FILE" ]; then
     [ ! -L "$METRICS_FILE" ] || dream_die "metrics file is a symlink, refusing to read it"
     jq -R -c 'fromjson? | select(type == "object")' "$METRICS_FILE" 2>/dev/null | jq -c -s --argjson start "$day_start" --argjson end "$day_end" '
       def engine_parts: if . == "ambos" then ["claude", "codex"] else split("+") end;
+      def published: ((.status // "success") | IN("success", "degraded")) and ((.report // "") | type == "string" and . != "");
+      def of_engine($engine): [.outcomes[]? | select((.source // "" | engine_parts) | index($engine)) | {severity, source, status, reason}];
       . as $all
-      | $all[] | select(.type == "run" and (.ts | type) == "number" and .ts >= $start and .ts < $end)
+      | [$all[] | select(.type == "run" and (.ts | type) == "number")] as $runs
+      | [$all[] | select(.type == "findings" and (.ts | type) == "number")] as $findings_lines
+      | ([ $findings_lines[] as $f
+           | select([$runs[] | select(.hash == $f.hash and .round == $f.round and .repo == $f.repo)] | length == 0)
+           | ([$findings_lines[] | select(.repo == $f.repo and .ts < $f.ts) | .ts] | max // 0) as $after
+           | [$runs[] | select(.repo == $f.repo and published and .ts <= $f.ts and .ts > $after and .ts >= $f.ts - 3600)]
+           | group_by(.engine)[] | max_by(.ts)
+           | . as $run | ($f | of_engine($run.engine)) as $outcomes
+           | select($outcomes | length > 0)
+           | {report: $run.report, key: "\($f.ts):\($f.round)", outcomes: $outcomes} ]) as $by_time
+      | $runs[] | select(.ts >= $start and .ts < $end)
       | (.status // "success") as $status
-      | if ($status != "success" and $status != "degraded") then {kind: "failed"}
-        elif ((.report // "") | type) != "string" or (.report // "") == "" then {kind: "unlinked"}
+      | if ($status != "success" and $status != "degraded") then {kind: "failed", engine: (.engine // "other"), error: ((.error // "") | tostring | gsub("[\u0000-\u001f]"; " ") | .[0:300])}
+        elif (published | not) then {kind: "unlinked"}
         else . as $run
           | (if $run.mode == "plan-review" and ($run.hash | type) == "string" and ($run.round | type) == "number"
-             then [$all[] | select(.type == "findings" and .hash == $run.hash and .round == $run.round and .repo == $run.repo)] else [] end) as $findings
+             then [$findings_lines[] | select(.hash == $run.hash and .round == $run.round and .repo == $run.repo)] else [] end) as $findings
+          | ([$by_time[] | select(.report == $run.report)] | first) as $timed
           | {kind: "unit", engine: $run.engine, report: $run.report, sha: ($run.report_sha256 // ""),
              key: (if ($run.hash | type) == "string" and ($run.hash | test("^[0-9a-f]+$")) and ($run.round | type) == "number" and $run.round >= 1 and ($run.round | floor) == $run.round
-                   then "\($run.hash):\($run.round)" else "-" end),
-             outcomes: (if ($findings | length) == 1
-                        then [$findings[0].outcomes[]? | select((.source // "" | engine_parts) | index($run.engine)) | {severity, source, status, reason}]
-                        else null end)}
+                   then "\($run.hash):\($run.round)" else ($timed.key // "-") end),
+             outcomes: (if ($findings | length) == 1 then ($findings[0] | of_engine($run.engine)) else $timed.outcomes end)}
         end' >"$DREAM_WORK/candidates.jsonl" 2>/dev/null
   fi
-  local unit_count=0 unlinked_runs=0 failed_runs=0 missing_reports=0 replaced_reports=0 candidate kind report_path report_sha report_file report_dir
+  local unit_count=0 unlinked_runs=0 failed_runs=0 missing_reports=0 replaced_reports=0 no_outcomes=0 candidate kind report_path report_sha report_file report_dir
+  local failed_engine failed_error
+  : >"$DREAM_WORK/causes"
+  : >"$DREAM_WORK/errors"
   while IFS= read -r candidate; do
     kind="$(jq -r '.kind' <<<"$candidate")"
     case "$kind" in
-      failed) failed_runs=$((failed_runs + 1)); continue ;;
+      failed)
+        failed_runs=$((failed_runs + 1))
+        failed_engine="$(jq -r '.engine | tostring' <<<"$candidate")"
+        [[ " $DREAM_ENGINES " == *" $failed_engine "* ]] || failed_engine="other"
+        failed_error="$(jq -r '.error' <<<"$candidate")"
+        printf '%s %s\n' "$failed_engine" "$(dream_cause "$failed_error")" >>"$DREAM_WORK/causes"
+        printf 'failed_error: %s %s\n' "$failed_engine" "${failed_error:-no error recorded}" >>"$DREAM_WORK/errors"
+        continue ;;
       unlinked) unlinked_runs=$((unlinked_runs + 1)); continue ;;
     esac
     report_path="$(jq -r '.report' <<<"$candidate")"
@@ -5778,20 +5928,27 @@ cmd_dream() {
       replaced_reports=$((replaced_reports + 1)); continue
     fi
     unit_count=$((unit_count + 1))
-    jq -c --arg file "$report_file" '. + {file: $file}' <<<"$candidate" >"$DREAM_WORK/unit.$unit_count.json"
+    # A report with no recorded outcome can only come back "unknown": no call.
+    if [ "$(jq -r '.outcomes // [] | length' <<<"$candidate")" -eq 0 ]; then no_outcomes=$((no_outcomes + 1)); continue; fi
+    jq -c --arg file "$report_file" '. + {file: $file}' <<<"$candidate" >"$DREAM_WORK/unit.$((unit_count - no_outcomes)).json"
   done <"$DREAM_WORK/candidates.jsonl"
-  local analyze_count="$unit_count" skipped_budget=0
-  if [ "$unit_count" -gt $((max_calls - 1)) ]; then
+  local analyze_count=$((unit_count - no_outcomes)) skipped_budget=0
+  if [ "$analyze_count" -gt $((max_calls - 1)) ]; then
+    skipped_budget=$((analyze_count - (max_calls - 1)))
     analyze_count=$((max_calls - 1))
-    skipped_budget=$((unit_count - analyze_count))
   fi
+  local cause_lines
+  cause_lines="$(sort "$DREAM_WORK/causes" | uniq -c | awk '{printf "failed_run: %s %s %s\n", $2, $3, $1}')"
 
-  printf 'date: %s\nunits: %s\nto_analyze: %s\nskipped_budget: %s\nunlinked_runs: %s\nfailed_runs: %s\nmissing_reports: %s\nreplaced_reports: %s\n' \
-    "$date_arg" "$unit_count" "$analyze_count" "$skipped_budget" "$unlinked_runs" "$failed_runs" "$missing_reports" "$replaced_reports"
+  printf 'date: %s\nunits: %s\nto_analyze: %s\nskipped_budget: %s\nno_outcomes: %s\nunlinked_runs: %s\nfailed_runs: %s\nmissing_reports: %s\nreplaced_reports: %s\n' \
+    "$date_arg" "$unit_count" "$analyze_count" "$skipped_budget" "$no_outcomes" "$unlinked_runs" "$failed_runs" "$missing_reports" "$replaced_reports"
+  [ -z "$cause_lines" ] || printf '%s\n' "$cause_lines"
   [ "$dry_run" -eq 0 ] || return 0
 
   # --- Analyze ---
-  command -v claude >/dev/null 2>&1 || dream_die "claude not found on PATH"
+  if [ "$analyze_count" -gt 0 ]; then
+    command -v claude >/dev/null 2>&1 || dream_die "claude not found on PATH"
+  fi
   DREAM_TIMEOUT_BIN="$(resolve_timeout_bin)" || dream_die "neither 'timeout' nor 'gtimeout' found on PATH"
   DREAM_BUDGET="${CROSSCHECK_TIMEOUT:-600}"
   [[ "$DREAM_BUDGET" =~ ^[1-9][0-9]*$ ]] || DREAM_BUDGET=600
@@ -5801,28 +5958,46 @@ cmd_dream() {
   local categories_json engines_json
   categories_json="$(printf '%s\n' $DREAM_CATEGORIES | jq -R . | jq -cs .)"
   engines_json="$(printf '%s\n' $DREAM_ENGINES | jq -R . | jq -cs .)"
-  local analyzer_instructions="You are one analyzer of a nightly review of audit reports. You get ONE audit report written by one auditing engine and, when known, what happened to its findings. Classify every finding of the report. Reply with ONLY a JSON object: {\"findings\":[{\"severity\":\"CRITICAL|HIGH|MEDIUM|LOW\",\"category\":\"<one of: $DREAM_CATEGORIES>\",\"verdict\":\"real|false-alarm|unknown\"}]}. verdict real = the finding was a true problem and was incorporated; false-alarm = it was wrong or irrelevant and was rejected as such. A rejection for being out of scope is NOT a false alarm. The outcome lines carry no text and match findings only by severity, so use unknown whenever the match is ambiguous or outcomes are unknown. Never quote the report, never name files, repositories or people: the category is the only description allowed."
+  local analyzer_instructions="You are one analyzer of a nightly review of audit reports. You get ONE audit report written by one auditing engine and what happened to its findings. Classify every finding of the report. Reply with ONLY a JSON object: {\"findings\":[{\"severity\":\"CRITICAL|HIGH|MEDIUM|LOW\",\"category\":\"<one of: $DREAM_CATEGORIES>\",\"verdict\":\"real|false-alarm|unknown\",\"file\":\"<file the finding is about>\",\"change\":\"<one sentence>\"}]}. verdict real = the finding was a true problem and was incorporated; false-alarm = it was wrong or irrelevant and was rejected as such. A rejection for being out of scope is NOT a false alarm. The outcome lines carry no text and match findings only by severity, so use unknown whenever the match is ambiguous. For real and false-alarm findings only, give file as the report names it and change as the exact change the report asks for (for a false alarm, what not to flag again); leave both out when the report names no file."
   local organizer_instructions="You are the organizer of a nightly review of audit reports. You get tallies of analyzer verdicts per engine and category, and the previous learnings. Reply with ONLY a JSON object: {\"entries\":[{\"engine\":\"<engine id>\",\"category\":\"<category>\",\"status\":\"ok|conflict\"}],\"proposals\":[{\"kind\":\"test|rule|review-line\",\"category\":\"<category>\"}]}. Use status conflict only for an engine and category whose tallies contradict the previous learnings and you cannot decide which holds. Propose a kind only for a category that keeps coming back: test = a regression test would catch it, rule = a mechanical check would, review-line = a human reviewer should look for it. Engines: $DREAM_ENGINES. Categories: $DREAM_CATEGORIES. Never write any other text."
   : >"$DREAM_WORK/findings.tsv"
+  # Private: the analyzer's own words, for the local report only.
+  : >"$DREAM_WORK/private_proposals"
+  [ -f "$DREAM_WORK/costs" ] || : >"$DREAM_WORK/costs"
+  local cost_total
+  dream_report() { # $1 = learning entries, $2 = conflicts, $3 = new proposals, $4 = dropped organizer items, $5 = quarantined lines
+    cost_total="$(jq -s 'add // 0' "$DREAM_WORK/costs" 2>/dev/null || echo 0)"
+    printf 'date: %s\nread_units: %s\nanalyzed: %s\nskipped_budget: %s\nno_outcomes: %s\nunlinked_runs: %s\nfailed_runs: %s\nmissing_reports: %s\nreplaced_reports: %s\ninvalid_analyzer_replies: %s\ndropped_findings: %s\ndropped_organizer_items: %s\nquarantined_lines: %s\nlearning_entries: %s\nconflicts: %s\nproposals: %s\ncalls: %s\ncalls_without_cost: %s\ncost_usd: %s\n' \
+      "$date_arg" "$unit_count" "$analyzed" "$skipped_budget" "$no_outcomes" "$unlinked_runs" "$failed_runs" "$missing_reports" "$replaced_reports" \
+      "$invalid_analyzer_replies" "$dropped_findings" "$4" "$5" "$1" "$2" "$3" "$DREAM_CALLS" "$DREAM_CALLS_WITHOUT_COST" "$(printf '%.4f' "$cost_total")"
+    [ -z "$cause_lines" ] || printf '%s\n' "$cause_lines"
+  }
+  dream_local_extras() { cat "$DREAM_WORK/private_proposals" "$DREAM_WORK/errors"; }
+  # A failed call still leaves its cause in the local report. $1 = role.
+  dream_fail_call() {
+    atomic_write "$local_copy" "$(dream_report 0 0 0 0 0)
+dream_error: $1 $(dream_cause "$DREAM_ERROR") $DREAM_ERROR
+$(dream_local_extras)" || true
+    dream_die "$1 call failed or answered something unusable (see $local_copy); no branch created"
+  }
   local unit_index=1 invalid_analyzer_replies=0 dropped_findings=0 analyzed=0 unit_json unit_body validated unit_engine unit_key call_rc
   while [ "$unit_index" -le "$analyze_count" ]; do
     unit_json="$(cat "$DREAM_WORK/unit.$unit_index.json")"
     unit_engine="$(jq -r '.engine' <<<"$unit_json")"
     unit_key="$(jq -r '.key' <<<"$unit_json")"
     unit_body="$(printf 'DREAM-ANALYZER\nENGINE: %s\n' "$unit_engine"
-      jq -r 'if .outcomes == null then "OUTCOMES: unknown"
-             else ("OUTCOMES: \(.outcomes | length)"), (.outcomes[] | "OUTCOME \(.severity) \(.source) \(.status) \((.reason // "-") | tostring | gsub("[^A-Za-z0-9 ._,-]"; ""))") end' <<<"$unit_json"
+      jq -r '("OUTCOMES: \(.outcomes | length)"), (.outcomes[] | "OUTCOME \(.severity) \(.source) \(.status) \((.reason // "-") | tostring | gsub("[^A-Za-z0-9 ._,-]"; ""))")' <<<"$unit_json"
       printf 'REPORT:\n'
       head -c 60000 "$(jq -r '.file' <<<"$unit_json")")"
     dream_call analyzer "$analyzer_model" "$analyzer_instructions" "$unit_body"
     call_rc=$?
-    [ "$call_rc" -ne 1 ] || dream_die "analyzer call failed (see $STDERR_LOG_FILE); no branch created"
+    [ "$call_rc" -ne 1 ] || dream_fail_call analyzer
     analyzed=$((analyzed + 1))
     validated=""
     [ "$call_rc" -ne 0 ] || validated="$(jq -c --argjson cats "$categories_json" '
       if (.findings | type) == "array" then
         {total: (.findings | length),
-         ok: [.findings[] | select(type == "object" and (.severity | IN("CRITICAL", "HIGH", "MEDIUM", "LOW")) and (.category | IN($cats[])) and (.verdict | IN("real", "false-alarm", "unknown"))) | {category, verdict}]}
+         ok: [.findings[] | select(type == "object" and (.severity | IN("CRITICAL", "HIGH", "MEDIUM", "LOW")) and (.category | IN($cats[])) and (.verdict | IN("real", "false-alarm", "unknown"))) | {category, verdict, file, change}]}
       else empty end' <<<"$DREAM_REPLY" 2>/dev/null)"
     if [ -z "$validated" ]; then
       invalid_analyzer_replies=$((invalid_analyzer_replies + 1))
@@ -5830,21 +6005,18 @@ cmd_dream() {
       dropped_findings=$((dropped_findings + $(jq -r '.total - (.ok | length)' <<<"$validated")))
       # The unit's own engine is used, whatever engine the analyzer wrote.
       jq -r --arg engine "$unit_engine" --arg key "$unit_key" '.ok[] | [$engine, .category, .verdict, $key] | @tsv' <<<"$validated" >>"$DREAM_WORK/findings.tsv"
+      jq -r 'def line($max): tostring | gsub("[\u0000-\u001f|]+"; " ") | .[0:$max];
+             .ok[] | select(.verdict != "unknown" and (.file | type) == "string" and (.change | type) == "string")
+             | "proposal: \(.verdict) | \(.file | line(200)) | \(.change | line(300))"' <<<"$validated" >>"$DREAM_WORK/private_proposals"
     fi
     unit_index=$((unit_index + 1))
   done
 
-  local cost_total
-  [ -f "$DREAM_WORK/costs" ] || : >"$DREAM_WORK/costs"
-  dream_report() { # $1 = learning entries, $2 = conflicts, $3 = new proposals, $4 = dropped organizer items, $5 = quarantined lines
-    cost_total="$(jq -s 'add // 0' "$DREAM_WORK/costs" 2>/dev/null || echo 0)"
-    printf 'date: %s\nread_units: %s\nanalyzed: %s\nskipped_budget: %s\nunlinked_runs: %s\nfailed_runs: %s\nmissing_reports: %s\nreplaced_reports: %s\ninvalid_analyzer_replies: %s\ndropped_findings: %s\ndropped_organizer_items: %s\nquarantined_lines: %s\nlearning_entries: %s\nconflicts: %s\nproposals: %s\ncalls: %s\ncalls_without_cost: %s\ncost_usd: %s\n' \
-      "$date_arg" "$unit_count" "$analyzed" "$skipped_budget" "$unlinked_runs" "$failed_runs" "$missing_reports" "$replaced_reports" \
-      "$invalid_analyzer_replies" "$dropped_findings" "$4" "$5" "$1" "$2" "$3" "$DREAM_CALLS" "$DREAM_CALLS_WITHOUT_COST" "$(printf '%.4f' "$cost_total")"
-  }
-  if [ ! -s "$DREAM_WORK/findings.tsv" ]; then
-    atomic_write "$local_copy" "$(dream_report 0 0 0 0 0)" || dream_die "cannot write $local_copy"
-    echo "dream: nothing to learn for $date_arg (no usable finding), no branch"
+  # Applicable = at least one finding confirmed (real) or reverted (false alarm).
+  if ! grep -q -E $'\t(real|false-alarm)\t' "$DREAM_WORK/findings.tsv"; then
+    atomic_write "$local_copy" "$(dream_report 0 0 0 0 0)
+$(dream_local_extras)" || dream_die "cannot write $local_copy"
+    echo "dream: nothing to learn for $date_arg (no confirmed or reverted finding), no branch"
     return 0
   fi
 
@@ -5874,7 +6046,7 @@ cmd_dream() {
     grep -E '^- (claude[234]?|codex|gemini) \| [a-z-]+ \| real [0-9]+, false-alarm [0-9]+ \| as of [0-9-]+( \| CONFLICT)?$' "$DREAM_WORK/prev_learn.txt" 2>/dev/null)"
   dream_call organizer "$organizer_model" "$organizer_instructions" "$organizer_body"
   call_rc=$?
-  [ "$call_rc" -eq 0 ] || dream_die "organizer call failed or answered something unusable (see $STDERR_LOG_FILE); no branch created"
+  [ "$call_rc" -eq 0 ] || dream_fail_call organizer
   local organizer_json
   organizer_json="$(jq -c --argjson cats "$categories_json" --argjson engines "$engines_json" '
     if type == "object" then
@@ -5983,6 +6155,7 @@ cmd_dream() {
   # Private extras, after the branch exists: the local copy (units listed here
   # only) and the ledger of rounds that feeds the repeat rule across nights.
   atomic_write "$local_copy" "$report_text
+$(dream_local_extras)
 $(jq -r '"unit: \(.engine) \(.key)"' "$DREAM_WORK"/unit.[0-9]*.json 2>/dev/null)" || log "dream: could not write $local_copy"
   atomic_write "$dreams_dir/seen.json" "$(jq -c '.ledger' "$DREAM_WORK/merged.json")" || log "dream: could not write the ledger"
   echo "dream: created $branch_name on top of ${base_ref#refs/heads/}"

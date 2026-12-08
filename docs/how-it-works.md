@@ -87,7 +87,9 @@ find out; you're never blocked indefinitely.
   repo root is added as well (never `/`, never your home directory, and paths
   a task names outside that root stay denied, with the path in the log). A
   quota error (429) marks Gemini skipped until the time `agy` gives, and later
-  rounds skip it without calling `agy`. A run that times out with a partial
+  rounds skip it without calling `agy`. A Codex usage limit that names its
+  reset time does the same for Codex (delete `state/codex-skip-until` to try
+  sooner). A run that times out with a partial
   answer that already has findings is published as degraded. `agy` (1.5.6) has no flag to turn off MCP
   servers, extensions, hooks or workspace rule files, so those load as they
   would in your own `agy` session. `agy` has no stdin mode for the prompt, so
@@ -263,12 +265,21 @@ report and carries its sha256, so a report that a later run replaced is
 skipped). Outcomes (incorporated, rejected) live on the round's `findings`
 line; they are joined to a run only when exactly one such line exists for its
 hash, round and repo, and only the outcomes that name the run's engine.
+Research audits have no hash, so a `findings` line that matches no run joins,
+per engine, the latest run of its repo in the hour before it (and after that
+repo's previous `findings` line). A report with no recorded outcome costs no
+model call (`no_outcomes` counts them).
 
 One `claude -p` per report (a cheap model, `haiku` by default) classifies the
 findings; one more (`sonnet`) settles conflicts and nominates proposals. Both
 run with `--safe-mode` and an empty `--tools` list: no shell and no network
 tool. The CLI's own connection to the inference service is the only network
-use. A 429 or any failed call stops the run with no branch.
+use. A 429 or any failed call stops the run with no branch, and the local
+report says why (`dream_error`).
+
+A day with no confirmed or reverted finding creates no branch. Failed audits
+of the day are listed in both reports by cause (`failed_run: codex quota 2`);
+the local one also keeps each engine's own error text.
 
 The result is one commit on `dream/YYYY-MM-DD`, built in a detached worktree
 from the newest dream branch not merged yet (else `main`). Your current
@@ -286,7 +297,9 @@ to the private `dreams/quarantine.txt` in the state directory. Nothing is
 deleted: a line whose counts change moves under `## Superseded <date>`. A
 `CONFLICT` marker is added when the organizer cannot decide. Private extras
 (a report copy listing the units, the ledger of rounds behind the repeat rule)
-stay in `<state>/dreams/`.
+stay in `<state>/dreams/`. That local report also holds the concrete
+proposals, in the analyzer's own words, one per confirmed or reverted finding
+that names a file: `proposal: <verdict> | <file> | <exact change>`.
 
 ```
 crosscheck --dream --repo /path/to/plan-mode-crosscheck            # yesterday
