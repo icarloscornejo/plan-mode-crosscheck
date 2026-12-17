@@ -2932,6 +2932,8 @@ selftest_sysbash() {
 
 run_selftest() {
   local failures=0 tmp_home
+  # Checks compare sorted output and ordered text: pin C collation so a UTF-8 LANG cannot flip them.
+  export LC_ALL=C
   # Drop any real CLAUDE_CONFIG_DIR / CROSSCHECK_STATE_DIR inherited from the
   # actual session running this selftest. Without this, every "$run" call
   # below leaks straight through to the REAL profile's plan-mode-crosscheck
@@ -5689,6 +5691,8 @@ MM_CLAUDE_EOF
   adv_rc=$?
   adv --run --engine claude2 --mode plan-review --prompt-file "$gem_prompt" --hash adc00004 --out "$adv_root/state/reports/adv-f2.md" >/dev/null 2>&1
   check "advisors: advisor 1 succeeds and advisor 2 fails on its own model" "$adv_rc/$?/$(jq -r 'select(.type == "run" and .hash == "adc00004") | "\(.engine):\(.status)"' "$adv_root/metrics.jsonl" | sort | tr '\n' ' ')" "0/1/claude2:failed claude:success "
+  # The ordering checks rely on C collation whatever LANG the caller has.
+  check "selftest: sort order is the C order even under LANG=en_US.UTF-8" "$(printf 'claude:success\nclaude2:failed\n' | sort | tr '\n' ' ')" "claude2:failed claude:success "
 
   #     --config check in saved mode: one line per advisor id, each with its own model.
   adv --config set --engine claude --codex-model gpt-a --claude-model op-1 --claude-effort high --codex-effort medium \
