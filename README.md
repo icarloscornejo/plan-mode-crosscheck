@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-3.17.0-0071e3">
+  <img alt="Version" src="https://img.shields.io/badge/version-3.18.0-0071e3">
   <img alt="Claude Code" src="https://img.shields.io/badge/Claude%20Code-plugin-D97757?logo=anthropic&logoColor=white">
   <img alt="Engines" src="https://img.shields.io/badge/engines-Claude%20%7C%20Codex%20%7C%20Gemini-1d1d1f">
   <img alt="Read-only" src="https://img.shields.io/badge/auditors-read--only-5FA04E">
@@ -66,8 +66,10 @@ once and asks you whether to audit. Yes runs the audit; no shows the plan as
 is. If the plan changes, you're asked again: an approval never carries over to
 a plan that's since been edited.
 
-**On demand.** Type `/crosscheck` any time to get a second opinion on whatever
-you're discussing right now. No plan needed.
+**On demand.** Type `/crosscheck-research` any time to get a second opinion on
+whatever you're discussing right now, or on a plan file. No plan mode needed.
+It is its own small skill (about 7 KB), so a session that only audits on demand
+never loads the Plan Mode one (`/crosscheck`, about 37 KB).
 
 After each round you see every finding, one by one, most severe first, with a
 recommendation: one more round, or show the plan. Nothing loops on its own:
@@ -133,7 +135,7 @@ ever asking, the `crosscheck` skill isn't being invoked: look for a background
 `Bash` task with a descriptive label.
 
 **I want it off for a while.** Create `state/DISABLED` in the plugin's state
-folder. `/crosscheck` keeps working. See
+folder. `/crosscheck-research` keeps working. See
 [Configuration](docs/configuration.md#kill-switch).
 
 ## Learn more

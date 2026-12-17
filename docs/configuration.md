@@ -33,6 +33,39 @@ crosscheck --config set --engine E --claude-model C --codex-model M \
   (the engines with every advisor listed), which is what an audit launches.
   Each advisor has its own timeout budget (from its effort), and each costs a
   full audit of its own.
+- **Cost keys (all on by default).** They are saved in `config.json`, a full
+  `set` keeps the saved values, and given alone they change just those keys:
+  `crosscheck --config set --single-engine-max-bytes N --plan-claude-effort E --verdict-record on|off`.
+  - `single_engine_max_bytes` (default 8000, `0` turns it off): a plan prompt
+    smaller than this, counted before the context bundle, runs ONE engine when
+    two or more are configured (codex if configured, else the first), and so do
+    its scoped rounds. `crosscheck --engines-for --prompt-file PF` prints the
+    engines to launch. If that one engine fails, the skill launches the next one.
+  - `plan_claude_effort` (default `medium`; `low`..`max`, or `inherit` to give
+    every advisor its own effort back): the effort of every Claude advisor in
+    plan audits (a plan-review run, or a research run whose prompt opens with
+    `ROUND:`). It is the `effort` of the run line in `metrics.jsonl`, next to
+    `cost_usd`.
+  - `verdict_record` (default on): `crosscheck --verdict` writes a `verdict`
+    line per round (see "Verdict" below). Off prints the verdict only.
+- **Verdict.** `crosscheck --verdict [--hash H] --round N [--scope full|delta]
+  --report ENGINE:PATH ...` counts the severities of every report itself and
+  prints `verdict: approve` (no CRITICAL or HIGH in any report) or `verdict:
+  another round`, then the totals. It fails closed: a report with more `Kind:`
+  or severity-looking lines (any case, a `Severity:` label) than findings read,
+  with no closing `Coverage:` line, or that is a partial answer from a timeout,
+  prints `another round` and an `unverified:` line. The `verdict` line it appends to
+  `metrics.jsonl` (hash, round, scope, engines, per-engine counts, verdict) is
+  a separate type from the model's `findings` line, so the CRITICAL gate, the
+  stats tables and the nightly dream still read one line per round; `--stats`
+  adds a `Veredictos del script` line. Without `--hash` (an on-demand audit)
+  the hash is taken from the reports' own text.
+- **Cost per ticket.** Every `run` line carries `ticket` when the working
+  directory is on a branch named `KEY-123` or `team/key-123-something` (two or
+  more letters, any case, stored upper-case), next to
+  `repo`, `started_at` and `cost_usd`, which is what a per-ticket cost sum
+  reads. Only Claude runs report `cost_usd`; Codex and Gemini runs record
+  tokens and `cost_usd: null` (they bill on a subscription).
 - Model IDs are opaque strings: they may not be empty, start with `-`, or
   contain whitespace or shell metacharacters. If you compose the command by
   hand, single-quote every value.

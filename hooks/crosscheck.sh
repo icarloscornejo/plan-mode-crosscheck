@@ -816,6 +816,8 @@ ENGINE_ORDER="claude codex gemini"
 # round's engines and finding sources use this order.
 ROUND_ENGINE_ORDER="claude claude2 claude3 claude4 codex gemini"
 MAX_CLAUDE_ADVISORS=4
+# A plan prompt smaller than this runs one engine (0 = always every engine).
+SINGLE_ENGINE_MAX_DEFAULT=8000
 ADVISOR_LABEL_PATTERN='^[A-Za-z0-9 ._-]{0,30}$'
 # `default` is a reserved model value, not an id: the engine is started WITHOUT
 # its model flag and uses whatever its own CLI picks. Built-in fallbacks use it
@@ -869,6 +871,10 @@ valid_effort() {
   return 1
 }
 
+# The effort Claude advisors use for plan audits: any Claude effort, or
+# `inherit` (each advisor keeps its own).
+valid_plan_effort() { [ "$1" = "inherit" ] || valid_claude_effort "$1"; }
+
 valid_claude_effort() {
   local f="$1" x
   for x in $CONFIG_CLAUDE_EFFORTS; do [ "$x" = "$f" ] && return 0; done
@@ -903,7 +909,7 @@ resolve_config() {
   local engine="codex" codex_model="$MODEL_DEFAULT" claude_model="fable" codex_effort="medium"
   local codex_effort_source="default" claude_effort="medium" claude_effort_source="default"
   local gemini_model="$GEMINI_DEFAULT_MODEL" gemini_effort="$GEMINI_DEFAULT_EFFORT" gemini_effort_source="default"
-  local saved_advisors=""
+  local saved_advisors="" single_max="$SINGLE_ENGINE_MAX_DEFAULT" plan_effort="medium" verdict_record="true"
   if [ -s "$CONFIG_FILE" ]; then
     local cfg
     cfg="$(cat "$CONFIG_FILE" 2>/dev/null)" || return 1
@@ -957,6 +963,23 @@ resolve_config() {
       gemini_effort="$saved_gemini_effort"
       gemini_effort_source="config"
     fi
+    # CC-7 keys: absent means the default (on). A wrong value is invalid, never defaulted.
+    local saved_single saved_plan_effort saved_verdict
+    saved_single="$(printf '%s' "$cfg" | jq -r '.single_engine_max_bytes // empty' 2>/dev/null)"
+    if [ -n "$saved_single" ]; then
+      [[ "$saved_single" =~ ^[0-9]+$ ]] || return 1
+      single_max="$saved_single"
+    fi
+    saved_plan_effort="$(printf '%s' "$cfg" | jq -r '.plan_claude_effort // empty' 2>/dev/null)"
+    if [ -n "$saved_plan_effort" ]; then
+      valid_plan_effort "$saved_plan_effort" || return 1
+      plan_effort="$saved_plan_effort"
+    fi
+    # Not `// empty`: jq treats false as absent, and false is the value that matters.
+    saved_verdict="$(printf '%s' "$cfg" | jq -r 'if .verdict_record == null then empty else .verdict_record end' 2>/dev/null)"
+    if [ -n "$saved_verdict" ]; then
+      case "$saved_verdict" in true|false) verdict_record="$saved_verdict" ;; *) return 1 ;; esac
+    fi
   fi
   if [ -n "${CROSSCHECK_EFFORT:-}" ]; then
     # Not validated against CONFIG_EFFORTS: as before config.json existed, the
@@ -988,7 +1011,8 @@ resolve_config() {
     --arg codex_effort "$codex_effort" --arg codex_effort_source "$codex_effort_source" \
     --arg claude_effort "$claude_effort" --arg claude_effort_source "$claude_effort_source" \
     --arg gemini_model "$gemini_model" --arg gemini_effort "$gemini_effort" --arg gemini_effort_source "$gemini_effort_source" \
-    '{engine:$engine, engines:($engines | split(" ")), claude_model:$claude_model, codex_model:$codex_model, gemini_model:$gemini_model,
+    --argjson single_max "$single_max" --arg plan_effort "$plan_effort" --argjson verdict_record "$verdict_record" \
+    '{engine:$engine, single_engine_max_bytes:$single_max, plan_claude_effort:$plan_effort, verdict_record:$verdict_record, engines:($engines | split(" ")), claude_model:$claude_model, codex_model:$codex_model, gemini_model:$gemini_model,
       claude_effort:$claude_effort, codex_effort:$codex_effort, gemini_effort:$gemini_effort,
       codex_model_source:$codex_model_source, claude_effort_source:$claude_effort_source,
       codex_effort_source:$codex_effort_source, gemini_effort_source:$gemini_effort_source,
@@ -1255,22 +1279,55 @@ cmd_config() {
       local engine="" codex_model="" claude_model="" codex_effort="" claude_effort=""
       local gemini_model="$GEMINI_DEFAULT_MODEL" gemini_effort="$GEMINI_DEFAULT_EFFORT"
       local -a advisor_specs=()
+      local new_max="" new_plan_effort="" new_verdict="" gemini_flag=0
       while [ $# -gt 0 ]; do
         case "$1" in
+          --single-engine-max-bytes) new_max="${2:-}"; shift 2 ;;
+          --plan-claude-effort) new_plan_effort="${2:-}"; shift 2 ;;
+          --verdict-record) new_verdict="${2:-}"; shift 2 ;;
           --engine) engine="${2:-}"; shift 2 ;;
           --codex-model) codex_model="${2:-}"; shift 2 ;;
           --claude-model) claude_model="${2:-}"; shift 2 ;;
           --codex-effort) codex_effort="${2:-}"; shift 2 ;;
           --claude-effort) claude_effort="${2:-}"; shift 2 ;;
-          --gemini-model) gemini_model="${2:-}"; shift 2 ;;
-          --gemini-effort) gemini_effort="${2:-}"; shift 2 ;;
+          --gemini-model) gemini_model="${2:-}"; gemini_flag=1; shift 2 ;;
+          --gemini-effort) gemini_effort="${2:-}"; gemini_flag=1; shift 2 ;;
           # MODEL|EFFORT[|LABEL]: `|` never occurs in a valid model id.
           --claude-advisor) advisor_specs+=("${2:-}"); shift 2 ;;
           *) shift ;;
         esac
       done
+      # The three CC-7 keys, validated first (they are valid in both forms below).
+      [ -z "$new_max" ] || [[ "$new_max" =~ ^[0-9]+$ ]] || { echo "crosscheck --config set: --single-engine-max-bytes must be a whole number of bytes (0 turns the gate off)" >&2; return 2; }
+      [ -z "$new_plan_effort" ] || valid_plan_effort "$new_plan_effort" || { echo "crosscheck --config set: --plan-claude-effort must be one of: $CONFIG_CLAUDE_EFFORTS inherit" >&2; return 2; }
+      case "$new_verdict" in
+        ''|on|off) : ;;
+        *) echo "crosscheck --config set: --verdict-record must be on or off" >&2; return 2 ;;
+      esac
+      local patch
+      patch="$(jq -cn --arg max "$new_max" --arg eff "$new_plan_effort" --arg ver "$new_verdict" '
+        (if $max != "" then {single_engine_max_bytes: ($max | tonumber)} else {} end)
+        + (if $eff != "" then {plan_claude_effort: $eff} else {} end)
+        + (if $ver != "" then {verdict_record: ($ver == "on")} else {} end)')"
+      # Only those keys given: change them in the saved config, keep the rest.
+      if [ -z "$engine$codex_model$claude_model$codex_effort$claude_effort" ] && [ "$patch" != "{}" ] \
+        && [ "$gemini_flag" -eq 0 ] && [ ${#advisor_specs[@]} -eq 0 ]; then
+        local base
+        if [ -s "$CONFIG_FILE" ]; then
+          resolve_config >/dev/null 2>&1 || { echo "crosscheck --config set: $CONFIG_FILE is corrupt or invalid; run /crosscheck-setup to repair it" >&2; return 1; }
+          base="$(cat "$CONFIG_FILE" 2>/dev/null)"
+        else
+          # Defaults only: the transient CROSSCHECK_MODEL/EFFORT of this shell never reach the file.
+          base="$(unset CROSSCHECK_MODEL CROSSCHECK_EFFORT; resolve_config | jq -c '{engine, claude_model, codex_model, gemini_model, claude_effort, codex_effort, gemini_effort}')" || return 1
+        fi
+        mkdir -p "$STATE_ROOT" 2>/dev/null
+        atomic_write "$CONFIG_FILE" "$(jq -c --argjson patch "$patch" '. + $patch' <<<"$base")" || { echo "crosscheck --config set: failed to write $CONFIG_FILE" >&2; return 1; }
+        log "config set (keys only) $patch"
+        resolve_config
+        return
+      fi
       if [ -z "$engine" ] || [ -z "$codex_model" ] || [ -z "$claude_model" ] || [ -z "$codex_effort" ] || [ -z "$claude_effort" ]; then
-        echo "crosscheck --config set: --engine, --claude-model, --codex-model, --claude-effort, and --codex-effort are all required (--gemini-model and --gemini-effort are optional)" >&2
+        echo "crosscheck --config set: --engine, --claude-model, --codex-model, --claude-effort, and --codex-effort are all required (--gemini-model and --gemini-effort are optional); alone, --single-engine-max-bytes, --plan-claude-effort and --verdict-record change just those keys" >&2
         return 2
       fi
       valid_engine "$engine" || { echo "crosscheck --config set: --engine must be claude, codex, gemini, both (claude+codex), or a comma list of those engines (e.g. claude,codex,gemini)" >&2; return 2; }
@@ -1307,13 +1364,18 @@ cmd_config() {
       # No merge with whatever config.json already held: `set` always
       # supplies every field, so this also doubles as the repair path
       # for a corrupt config.json, with no separate "reset" command needed.
-      local json
+      # The CC-7 keys are the exception: a full set keeps the saved ones (or the
+      # defaults when none, or the file is unreadable) unless it names them.
+      local kept json
+      kept="$(resolve_config 2>/dev/null | jq -c '{single_engine_max_bytes, plan_claude_effort, verdict_record}' 2>/dev/null)"
+      [ -n "$kept" ] || kept="{}"
       json="$(jq -n --arg engine "$engine" --arg codex_model "$codex_model" --arg claude_model "$claude_model" \
         --arg codex_effort "$codex_effort" --arg claude_effort "$claude_effort" \
         --arg gemini_model "$gemini_model" --arg gemini_effort "$gemini_effort" --argjson advisors "$advisors_json" \
+        --argjson kept "$kept" --argjson patch "$patch" \
         '{engine:$engine, claude_model:$claude_model, codex_model:$codex_model, gemini_model:$gemini_model,
           claude_effort:$claude_effort, codex_effort:$codex_effort, gemini_effort:$gemini_effort}
-         + (if ($advisors | length) > 0 then {claude_advisors:$advisors} else {} end)')"
+         + (if ($advisors | length) > 0 then {claude_advisors:$advisors} else {} end) + $kept + $patch')"
       atomic_write "$CONFIG_FILE" "$json" || {
         echo "crosscheck --config set: failed to write $CONFIG_FILE" >&2
         return 1
@@ -1339,12 +1401,26 @@ assemble_task() {
   printf '%s\n%s\n---' "$instructions" "$body"
 }
 
+# Prints the ticket key of the current git branch, nothing when there is none.
+ticket_of_branch() {
+  local branch pattern='^([^/]+/)?([A-Za-z]{2,}[A-Za-z0-9_]*-[0-9]+)([^0-9]|$)'
+  branch="$(git symbolic-ref --short -q HEAD 2>/dev/null)" || return 0
+  [[ "$branch" =~ $pattern ]] && printf '%s' "${BASH_REMATCH[2]}" | tr '[:lower:]' '[:upper:]'
+  return 0
+}
+
 # Appends one JSON line to METRICS_FILE. Never fails its caller: a metrics
 # problem must not block an audit or leave a plan hash undecided. Lines stay
 # well under PIPE_BUF, so the two parallel `--run` calls of `both` can append
 # without interleaving.
 append_metric() {
-  local line="$1"
+  local line="$1" ticket
+  # The ticket key of the worktree branch (CC-7 from CC-7-some-work, also after a
+  # `team/` prefix), so a cost sum can pick a ticket's runs without a time window.
+  ticket="$(ticket_of_branch)"
+  if [ -n "$ticket" ] && [ -n "$line" ]; then
+    line="$(jq -c --arg ticket "$ticket" 'if .type == "run" then . + {ticket: $ticket} else . end' <<<"$line" 2>/dev/null || printf '%s' "$line")"
+  fi
   # Only `run` lines carry the run's own telemetry (bundle, tool calls, turns).
   if [ -n "$RUN_TELEMETRY" ] && [ -n "$line" ]; then
     line="$(jq -c --argjson telemetry "$RUN_TELEMETRY" 'if .type == "run" then . + $telemetry else . end' <<<"$line" 2>/dev/null || printf '%s' "$line")"
@@ -1582,6 +1658,17 @@ cmd_run() {
   local engine_model engine_effort
   engine_model="$(printf '%s' "$resolved_config" | jq -r ".${engine}_model")"
   engine_effort="$(printf '%s' "$resolved_config" | jq -r ".${engine}_effort")"
+  # Plan audits run every Claude advisor at the plan effort (default medium);
+  # `inherit` keeps the advisor's own, and a plain research request does. A plan
+  # audit is a plan-review run or a research run whose prompt opens with `ROUND:`
+  # (the shape Doer sends through the on-demand entry).
+  # (`--config check` sends `ROUND: 1` too, in its own mode, and must test the
+  # effort being chosen.)
+  if { [ "$mode" = "plan-review" ] || { [ "$mode" = "research" ] && [ -n "$round" ]; }; } && [ "$engine_kind" = "claude" ]; then
+    local plan_effort
+    plan_effort="$(printf '%s' "$resolved_config" | jq -r '.plan_claude_effort')"
+    [ "$plan_effort" = "inherit" ] || engine_effort="$plan_effort"
+  fi
   CROSSCHECK_MODEL="$engine_model"
   CROSSCHECK_EFFORT="$engine_effort"
   local budget="${CROSSCHECK_TIMEOUT:-$(timeout_default_for_effort "$engine_effort")}"
@@ -2255,16 +2342,151 @@ cmd_metrics_findings() {
   return 0
 }
 
+# --- `--verdict`: the round's verdict from the reports themselves, so "0
+# HIGH/CRITICAL" is counted by a script and the findings record always exists.
+# `--verdict [--hash H] --round N [--scope full|delta] --report ENGINE:PATH...`.
+# Counts the finding lines of every report (severity first; markdown, a list
+# number or [BRACKETS] around it tolerated; prose that merely contains a
+# severity word is not a finding), prints `verdict: approve` when no report has
+# a CRITICAL or HIGH and `verdict: another round` otherwise (also when a report
+# has more Kind lines than findings read, or is a timeout's partial answer: it
+# fails closed), then the totals, and (unless verdict_record is off) appends a
+# `verdict` line with the per-engine counts. It is its own type, not `findings`,
+# so the CRITICAL gate, --stats, the missing-record check and --dream, which all
+# read the model's merged `findings` line, never see a second line per round.
+# shortcut: counts per engine as reported, no merging of one defect across
+# engines; the skill dedupes for the relay, the verdict only needs "any HIGH".
+verdict_dash=$'(-|\xe2\x80\x93|\xe2\x80\x94)'
+verdict_count() {
+  local severity="$1" file="$2"
+  grep -c -E "^[[:space:]]*[-*#0-9.)[:space:]]*((\\*\\*)?$severity(\\*\\*)?(:|[[:space:]]+$verdict_dash[[:space:]])|\\[$severity\\])" "$file" 2>/dev/null || true
+}
+
+cmd_verdict() {
+  local hash="" round="" scope="full" spec engine path severity n
+  local -a engines=() paths=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --hash) hash="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
+      --round) round="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
+      --scope) scope="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
+      --report)
+        spec="${2:-}"; shift $(( $# >= 2 ? 2 : 1 ))
+        engine="${spec%%:*}"; path="${spec#*:}"
+        [[ "$spec" == *:* ]] && [[ "$engine" =~ ^(claude[234]?|codex|gemini)$ ]] || { echo "crosscheck --verdict: --report must be ENGINE:PATH with ENGINE claude, claude2..4, codex or gemini" >&2; return 2; }
+        [ -f "$path" ] && [ -r "$path" ] || { echo "crosscheck --verdict: cannot read the report $path" >&2; return 2; }
+        engines+=("$engine"); paths+=("$path") ;;
+      *) shift ;;
+    esac
+  done
+  [ ${#engines[@]} -gt 0 ] || { echo "crosscheck --verdict: at least one --report ENGINE:PATH is required" >&2; return 2; }
+  [[ "$round" =~ ^[1-9][0-9]*$ ]] || { echo "crosscheck --verdict: --round is required and must be a positive integer" >&2; return 2; }
+  case "$scope" in full|delta) : ;; *) echo "crosscheck --verdict: --scope must be one of: full delta" >&2; return 2 ;; esac
+  # No hash (an on-demand audit has none): a stable one from the reports' own text.
+  if [ -z "$hash" ]; then
+    hash="$(cat "${paths[@]}" | shasum -a 256 | cut -c1-12)"
+  fi
+  [[ "$hash" =~ ^[0-9a-f]+$ ]] || { echo "crosscheck --verdict: --hash must be hex" >&2; return 2; }
+  local joined round_engines
+  joined="$(IFS=,; printf '%s' "${engines[*]}")"
+  round_engines="$(engine_list "$joined" "$ROUND_ENGINE_ORDER")" || { echo "crosscheck --verdict: each engine may be reported once" >&2; return 2; }
+  joined="$(engine_normalized "$joined" "$ROUND_ENGINE_ORDER")"
+  [ "$joined" = "claude,codex" ] && joined="both"
+  command -v jq >/dev/null 2>&1 || { echo "crosscheck --verdict: jq not found on PATH" >&2; return 1; }
+
+  local counts="{}" index total_blocking=0 sum_c=0 sum_h=0 sum_m=0 sum_l=0 mine mine_total kinds loose doubts=""
+  for index in "${!engines[@]}"; do
+    mine="{}"; mine_total=0
+    for severity in CRITICAL HIGH MEDIUM LOW; do
+      n="$(verdict_count "$severity" "${paths[$index]}")"
+      [[ "$n" =~ ^[0-9]+$ ]] || n=0
+      [ "$n" -eq 0 ] || mine="$(jq -c --arg s "$severity" --argjson n "$n" '. + {($s): $n}' <<<"$mine")"
+      mine_total=$((mine_total + n))
+      case "$severity" in
+        CRITICAL) sum_c=$((sum_c + n)) ;; HIGH) sum_h=$((sum_h + n)) ;;
+        MEDIUM) sum_m=$((sum_m + n)) ;; LOW) sum_l=$((sum_l + n)) ;;
+      esac
+    done
+    [ "$mine" = "{}" ] || counts="$(jq -cS --arg e "${engines[$index]}" --argjson mine "$mine" '. + {($e): $mine}' <<<"$counts")"
+    # Fail closed: a report is approved only when the count can be trusted. More
+    # Kind lines (every finding has one) or more severity-looking lines (any
+    # case, a `Severity:` label) than findings read mean a form the parser
+    # missed; no closing Coverage line, or the timeout caveat, mean a cut-off
+    # answer that may be missing findings altogether.
+    kinds="$(grep -c -i -E '^[[:space:]]*[-*#0-9.)[:space:]]*(\*\*)?Kind(\*\*)?[[:space:]]*:' "${paths[$index]}" 2>/dev/null || true)"
+    loose="$(grep -c -i -E "^[[:space:]]*[-*#0-9.)[:space:]]*(\\*\\*)?(severity(\\*\\*)?[[:space:]]*:|(critical|high|medium|low)(\\*\\*)?[[:space:]]*(:|$verdict_dash|\\])|\\[(critical|high|medium|low)\\])" "${paths[$index]}" 2>/dev/null || true)"
+    [[ "$kinds" =~ ^[0-9]+$ ]] || kinds=0
+    [[ "$loose" =~ ^[0-9]+$ ]] || loose=0
+    [ "$kinds" -le "$mine_total" ] || doubts="$doubts${doubts:+, }${engines[$index]} has $kinds Kind lines but $mine_total findings read"
+    [ "$loose" -le "$mine_total" ] || doubts="$doubts${doubts:+, }${engines[$index]} has $loose severity lines but $mine_total findings read"
+    grep -q -i -E '^[[:space:]]*(\*\*)?Coverage(\*\*)?[[:space:]]*:' "${paths[$index]}" 2>/dev/null \
+      || doubts="$doubts${doubts:+, }${engines[$index]} has no Coverage line (cut off or malformed)"
+    if grep -q '^crosscheck: this audit timed out' "${paths[$index]}" 2>/dev/null; then
+      doubts="$doubts${doubts:+, }${engines[$index]} is a partial answer (timeout)"
+    fi
+  done
+  total_blocking=$((sum_c + sum_h))
+  if [ "$total_blocking" -eq 0 ] && [ -z "$doubts" ]; then printf 'verdict: approve\n'; else printf 'verdict: another round\n'; fi
+  printf 'CRITICAL %s, HIGH %s, MEDIUM %s, LOW %s\n' "$sum_c" "$sum_h" "$sum_m" "$sum_l"
+  [ -z "$doubts" ] || printf 'unverified: %s\n' "$doubts"
+
+  local wanted
+  wanted="$(resolve_config 2>/dev/null | jq -r '.verdict_record' 2>/dev/null)"
+  if [ "$wanted" != "false" ]; then
+    mkdir -p "$STATE_ROOT" 2>/dev/null
+    append_metric "$(jq -cn --arg hash "$hash" --arg engines "$joined" --arg scope "$scope" --arg repo "$(basename -- "$PWD")" \
+      --argjson round "$round" --argjson ts "$(date +%s)" --argjson counts "$counts" \
+      --arg verdict "$([ "$total_blocking" -eq 0 ] && [ -z "$doubts" ] && echo approve || echo another-round)" \
+      '{type:"verdict", ts:$ts, hash:$hash, round:$round, engines:$engines, scope:$scope, repo:$repo, counts:$counts, verdict:$verdict}')"
+    log "verdict round=$round engines=$joined scope=$scope hash=$hash blocking=$total_blocking"
+  fi
+  return 0
+}
+
+# --- `--engines-for --prompt-file PF`: which engines to launch for this
+# prompt, one line. Every run engine, except a prompt smaller than
+# single_engine_max_bytes (0 = gate off) with two or more run engines: one
+# engine, codex when it is configured, else the first.
+#
+# The size is the prompt's own text, up to the CONTEXT BUNDLE section: the
+# bundle is shared context and says nothing about how big the plan is.
+# $1 = prompt file, $2 = resolved config JSON; prints the gated engine, or
+# nothing when the gate does not apply.
+gated_engine() {
+  local pf="$1" cfg="$2" max size
+  max="$(jq -r '.single_engine_max_bytes' <<<"$cfg")"
+  [ "$max" -gt 0 ] && [ "$(jq '.run_engines | length' <<<"$cfg")" -gt 1 ] || return 0
+  size="$(sed '/^CONTEXT BUNDLE:/,$d' "$pf" | wc -c | tr -d ' ')"
+  [ "$size" -lt "$max" ] || return 0
+  jq -r '.run_engines | (map(select(. == "codex")) + .)[0]' <<<"$cfg"
+}
+
+cmd_engines_for() {
+  local pf="" cfg gated
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --prompt-file) pf="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
+      *) shift ;;
+    esac
+  done
+  [ -n "$pf" ] && [ -f "$pf" ] && [ -r "$pf" ] || { echo "crosscheck --engines-for: --prompt-file must be a readable file" >&2; return 2; }
+  cfg="$(resolve_config)" || { echo "crosscheck --engines-for: $CONFIG_FILE is corrupt or invalid. Run /crosscheck-setup to fix it." >&2; return 1; }
+  gated="$(gated_engine "$pf" "$cfg")"
+  if [ -n "$gated" ]; then printf '%s\n' "$gated"; else jq -r '.run_engines | join(" ")' <<<"$cfg"; fi
+}
+
 # --- `--next-round`: what follows a relayed round, so the skill never picks
 # the next step, engine or scope by judgment. Reads the config, writes nothing.
 # --round = completed audit rounds including the relayed one; --scoped-streak =
 # consecutive scoped rounds ending with it. Prints {"next","launch","reason"},
 # where each launch entry is the engine part of one `--run`. ---
 cmd_next_round() {
-  local round="" streak="0" item severity kind item_status
+  local round="" streak="0" item severity kind item_status prompt_file=""
   local -a items=()
   while [ $# -gt 0 ]; do
     case "$1" in
+      # The round's prompt file: a small plan (see --engines-for) stays on its one engine.
+      --prompt-file) prompt_file="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
       --round) round="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
       --scoped-streak) streak="${2:-}"; shift $(( $# >= 2 ? 2 : 1 )) ;;
       --item) items+=("${2:-}"); shift $(( $# >= 2 ? 2 : 1 )) ;;
@@ -2314,10 +2536,16 @@ cmd_next_round() {
   else
     next="show"; reason="no CRITICAL and no HIGH left to verify (none, or only rejected or not-applicable process ones)"
   fi
+  local gated=""
+  if [ -n "$prompt_file" ]; then
+    [ -f "$prompt_file" ] && [ -r "$prompt_file" ] || { echo "crosscheck --next-round: --prompt-file must be a readable file" >&2; return 2; }
+    gated="$(gated_engine "$prompt_file" "$resolved_config")"
+  fi
   # A process-only scoped round runs ONE engine: codex if configured, else claude, else gemini.
-  jq -cn --arg next "$next" --arg fanout "$fanout" --argjson engines "$configured_engines" --arg reason "$reason" '
+  jq -cn --arg next "$next" --arg fanout "$fanout" --argjson engines "$configured_engines" --arg reason "$reason" --arg gated "$gated" '
     {next: $next,
-       launch: (if $next == "scoped" and $fanout == "1" then $engines | map("--engine " + . + " --scope delta")
+       launch: (if $next == "scoped" and $gated != "" then ["--engine " + $gated + " --scope delta"]
+                elif $next == "scoped" and $fanout == "1" then $engines | map("--engine " + . + " --scope delta")
                 elif $next == "scoped" then ["--engine " + (if ($engines | index("codex")) != null then "codex" elif ($engines | index("claude")) != null then "claude" else "gemini" end) + " --scope delta"]
                 else [] end),
        reason: $reason}'
@@ -2402,6 +2630,7 @@ map(if .type == "findings" then normalize_outcomes else . end)
 | (map(select(.type == "run"))) as $every_run
 | (map(select(.type == "findings")) | group_by([.hash, .round]) | map(last)) as $round_records
 | (map(select(.type == "findings")) | group_by(.hash) | map(last)) as $plan_rounds
+| (map(select(.type == "verdict"))) as $verdicts
 | map(select(.scope != "delta"))
 | (map(select(.type == "run"))) as $all_runs
 | ($all_runs | map(select(.mode == "plan-review" and (.model // "") != ""))) as $audit_runs
@@ -2416,6 +2645,7 @@ map(if .type == "findings" then normalize_outcomes else . end)
 | [
     "Planes auditados: \($rounds | map(select(.round == 1)) | length)",
     "Planes con mas de una ronda: \($plan_rounds | map(select(.round == 2)) | length)",
+    "Veredictos del script: \($verdicts | length) (approve \([$verdicts[] | select(.verdict == "approve")] | length), otra ronda \([$verdicts[] | select(.verdict != "approve")] | length))",
     "Auditorias por motor y modelo:",
     ($runs | group_by([.engine, .model]) | .[] | "  \(.[0].engine) \(.[0].model): \(length)\(averages)"),
     "Auditorias degradadas: \($runs | map(select(.status == "degraded")) | length)",
@@ -3596,7 +3826,7 @@ AGY_STUB_EOF
   } >"$claude_stub/claude"
   chmod +x "$claude_stub/claude"
   local arn_model="arn:aws:bedrock:us-east-1:123456789012:custom-model/abc"
-  out="$(HOME="$tmp_home" "$run" --config set --engine both --codex-model gpt-9-configtest --claude-model "$arn_model" --codex-effort medium --claude-effort max)"
+  out="$(HOME="$tmp_home" "$run" --config set --engine both --codex-model gpt-9-configtest --claude-model "$arn_model" --codex-effort medium --claude-effort max --plan-claude-effort inherit)"
   rc=$?
   check "config set accepts an opaque claude model id with / and :" "$rc" "0"
   out="$(HOME="$tmp_home" "$run" --config get)"
@@ -4427,10 +4657,13 @@ AGY_STUB_EOF
   # 45. SKILL.md carries every decision the model needs, as literal text. A
   #     model executes it, so this only guards that the text exists.
   local skill_md phrase
-  skill_md="$(dirname "$run")/../skills/crosscheck/SKILL.md"
-  check "SKILL.md is found next to the hook" "$([ -r "$skill_md" ] && echo yes || echo no)" "yes"
+  # Both skills (entry A, and entry B in crosscheck-research) read as one text:
+  # these checks guard that every decision exists somewhere, not in which file.
+  skill_md="$tmp_home/skills-all.md"
+  cat "$(dirname "$run")/../skills/crosscheck/SKILL.md" "$(dirname "$run")/../skills/crosscheck-research/SKILL.md" >"$skill_md" 2>/dev/null
+  check "SKILL.md is found next to the hook" "$([ -r "$skill_md" ] && [ -s "$skill_md" ] && echo yes || echo no)" "yes"
   for phrase in "--next-round" "--item SEV:KIND:STATUS" "--scoped-streak" "including the round just relayed" "launched verbatim" \
-    "every entry of \`launch\`" "--mode research --prompt-file" "even when nothing was incorporated" "(a')" "(b)" "(c)" \
+    "every entry of \`launch\`" "--mode research --prompt-file" "even when nothing was incorporated" "(a')" "(c)" \
     "stale, contradictory or wrong description of what will be built" "completed audit rounds" \
     "next-round unavailable, recommending a full round" "scoped run fails" "never lower" "Kind: change|process"; do
     check "SKILL.md names: $phrase" "$(tr -s '[:space:]' ' ' <"$skill_md" 2>/dev/null | grep -q -i -F -- "$phrase" && echo yes || echo no)" "yes"
@@ -5252,8 +5485,8 @@ MM_CLAUDE_EOF
   check "CHANGELOG has a 3.10.0 entry that mentions agy" "$(awk '/^## 3\.10\.0/{f=1; next} /^## /{f=0} f' "$changelog_md" 2>/dev/null | grep -c -F 'agy' | awk '{print ($1 > 0) ? "yes" : "no"}')" "yes"
   check "how-it-works says shell is denied for Gemini" "$(tr -s '[:space:]' ' ' <"$(dirname "$run")/../docs/how-it-works.md" 2>/dev/null | grep -q -F 'denies every shell command' && echo yes || echo no)" "yes"
   check "plugin.json version equals the CHANGELOG top entry" "$(jq -r '.version' "$plugin_json" 2>/dev/null)" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')"
-  check "the CHANGELOG top entry is 3.17.0" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.17.0"
-  check "the README badge says 3.17.0" "$(grep -c -F 'badge/version-3.17.0-' "$readme_md" 2>/dev/null)" "1"
+  check "the CHANGELOG top entry is 3.18.0" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.18.0"
+  check "the README badge says 3.18.0" "$(grep -c -F 'badge/version-3.18.0-' "$readme_md" 2>/dev/null)" "1"
   # 55. Context bundle (`--bundle`): the files and symbols a plan names, cut to
   #     the relevant lines, inside the git root and nothing else.
   local bundle_state="$tmp_home/bundle-state" bundle_repo="$tmp_home/bundle-repo" bundle_plan="$tmp_home/bundle-plan.md" bundle_out bundle_index
@@ -5701,6 +5934,158 @@ MM_CLAUDE_EOF
   printf 'iserror' >"$dr_stub/analyzer.mode"
   d2 --date 2026-06-03 >/dev/null 2>&1; dr_rc=$?
   check "a failed analyzer call writes its cause to the local report" "$dr_rc/$(grep -c -x 'dream_error: analyzer quota rate limited' "$d2_root/dreams/2026-06-03.md" 2>/dev/null)/$(d2_branches)" "1/1/1"
+
+  # 60. Verdict, size gate, plan effort, ticket key and the new config keys
+  #     (CC-7). Fixtures are invented; no engine is called but the stubs.
+  local v_root="$tmp_home/cc7-root" v_dir="$tmp_home/cc7-fix" v_out v_rc v_repo="$tmp_home/cc7-repo"
+  local plugin_root
+  plugin_root="$(cd "$(dirname "$run")/.." && pwd)"
+  local v_run_abs
+  v_run_abs="$(cd "$(dirname "$run")" && pwd)/$(basename "$run")"
+  mkdir -p "$v_root" "$v_dir"
+  vrun() { CROSSCHECK_STATE_DIR="$v_root" HOME="$tmp_home" "$run" "$@" 2>&1 </dev/null; }
+  vlast() { jq -c "select(.type == \"verdict\") | $1" "$v_root/metrics.jsonl" 2>/dev/null | tail -n 1; }
+  printf '1. HIGH - Missing test\nEvidence: x\n\n2. **MEDIUM**: wording\n3. [LOW] nit\nCoverage: plan\n' >"$v_dir/a.md"
+  printf '**CRITICAL** - data loss\n- MEDIUM: n\nThe HIGH risk of rain is not a finding.\n' >"$v_dir/b.md"
+  printf 'MEDIUM: only\n2) LOW - x\nCoverage: all\n' >"$v_dir/c.md"
+  printf 'No material findings.\nCoverage: all\n' >"$v_dir/d.md"
+  vrun --config set --engine claude,codex --codex-model gpt-a --claude-model opus-x --codex-effort medium --claude-effort max >/dev/null
+
+  v_out="$(vrun --verdict --hash c7a1 --round 1 --report claude:"$v_dir/a.md")"
+  check "verdict: one HIGH asks for another round and prints the totals" "$(printf '%s' "$v_out" | tr '\n' '|')" "verdict: another round|CRITICAL 0, HIGH 1, MEDIUM 1, LOW 1"
+  v_out="$(vrun --verdict --hash c7a2 --round 1 --report claude:"$v_dir/c.md" --report codex:"$v_dir/d.md" | head -n 1)"
+  check "verdict: only MEDIUM and LOW approves" "$v_out" "verdict: approve"
+  vrun --verdict --hash c7a3 --round 2 --scope delta --report claude:"$v_dir/a.md" --report codex:"$v_dir/b.md" >/dev/null
+  check "verdict: the record counts per engine, tolerating markdown and ignoring prose" "$(vlast '.counts')" '{"claude":{"HIGH":1,"LOW":1,"MEDIUM":1},"codex":{"CRITICAL":1,"MEDIUM":1}}'
+  check "verdict: the record is its own type, apart from the model's findings line, with hash, round, scope, engines and verdict" "$(vlast '[.hash, .round, .scope, .engines, .verdict] | join(" ")')" '"c7a3 2 delta both another-round"'
+  check "verdict: it leaves no findings line for the gate, stats, dream and the missing-record check to see" "$(jq -c 'select(.type == "findings")' "$v_root/metrics.jsonl" 2>/dev/null | wc -l | tr -d ' ')" "0"
+  # Forms the first parser missed, and the two ways a report can hide a finding.
+  printf '1. **HIGH** %s title\nKind: change\nCoverage: x\n' "$(printf '\xe2\x80\x94')" >"$v_dir/e.md"
+  printf '1. [CRITICAL] bracketed\nKind: change\n- **HIGH:** colon inside bold\nKind: process\nCoverage: x\n' >"$v_dir/f.md"
+  printf '1. Severe: a HIGH in prose only\nKind: change\nCoverage: x\n' >"$v_dir/g.md"
+  printf 'MEDIUM: kept\nKind: change\nCoverage: x\ncrosscheck: this audit timed out after 600s and the answer is partial.\n' >"$v_dir/h.md"
+  printf '1. **Severity**: High\n**Kind**: change\nCoverage: x\n' >"$v_dir/i.md"
+  printf '1. High %s title\n5. Kind: change\nCoverage: x\n' "$(printf '\xe2\x80\x94')" >"$v_dir/j.md"
+  printf 'No material findings.\n' >"$v_dir/k.md"
+  check "verdict: a Severity label with a mixed-case value fails closed" "$(vrun --verdict --hash c7b5 --round 1 --report claude:"$v_dir/i.md" | sed -n '1p;3p' | tr '\n' '|')" "verdict: another round|unverified: claude has 1 Kind lines but 0 findings read, claude has 1 severity lines but 0 findings read|"
+  check "verdict: a mixed-case severity in a numbered item fails closed" "$(vrun --verdict --hash c7b6 --round 1 --report claude:"$v_dir/j.md" | sed -n 1p)" "verdict: another round"
+  check "verdict: no Coverage line fails closed, even with no findings" "$(vrun --verdict --hash c7b7 --round 1 --report claude:"$v_dir/k.md" | sed -n '1p;3p' | tr '\n' '|')" "verdict: another round|unverified: claude has no Coverage line (cut off or malformed)|"
+  check "verdict: a severity followed by an em dash counts" "$(vrun --verdict --hash c7b1 --round 1 --report codex:"$v_dir/e.md" | sed -n 2p)" "CRITICAL 0, HIGH 1, MEDIUM 0, LOW 0"
+  check "verdict: [CRITICAL] and **HIGH:** count" "$(vrun --verdict --hash c7b2 --round 1 --report codex:"$v_dir/f.md" | sed -n 2p)" "CRITICAL 1, HIGH 1, MEDIUM 0, LOW 0"
+  check "verdict: more Kind lines than findings read fails closed" "$(vrun --verdict --hash c7b3 --round 1 --report codex:"$v_dir/g.md" | sed -n '1p;3p' | tr '\n' '|')" "verdict: another round|unverified: codex has 1 Kind lines but 0 findings read|"
+  check "verdict: a partial timeout answer fails closed" "$(vrun --verdict --hash c7b4 --round 1 --report gemini:"$v_dir/h.md" | sed -n '1p;3p' | tr '\n' '|')" "verdict: another round|unverified: gemini is a partial answer (timeout)|"
+  check "verdict: with no hash the record gets one from the reports, distinct per audit" "$(vrun --verdict --round 1 --report codex:"$v_dir/c.md" >/dev/null; vrun --verdict --round 1 --report codex:"$v_dir/d.md" >/dev/null; jq -r 'select(.type == "verdict") | .hash' "$v_root/metrics.jsonl" | tail -n 2 | sort -u | wc -l | tr -d ' ')" "2"
+  check "stats: the verdicts of the script are counted" "$(vrun --stats "$v_root/metrics.jsonl" | grep -c '^Veredictos del script: [1-9]')" "1"
+  vrun --verdict --hash c7a4 --round 1 --report codex:"$v_dir/d.md" >/dev/null
+  check "verdict: a report with no findings still writes a record, with empty counts" "$(vlast '[.hash, (.counts | length)] | join(" ")')" '"c7a4 0"'
+  v_out="$(vrun --verdict --hash c7a5 --round 1 --report codex:"$v_dir/b.md" | head -n 1)"
+  check "verdict: one CRITICAL asks for another round" "$v_out" "verdict: another round"
+  vrun --config set --verdict-record off >/dev/null
+  v_before="$(wc -l <"$v_root/metrics.jsonl" | tr -d ' ')"
+  v_out="$(vrun --verdict --hash c7a6 --round 1 --report codex:"$v_dir/c.md" | head -n 1)"
+  check "verdict_record off: the verdict prints and no line is written" "$v_out/$(wc -l <"$v_root/metrics.jsonl" | tr -d ' ')" "verdict: approve/$v_before"
+  vrun --config set --verdict-record on >/dev/null
+  vrun --verdict --hash c7a7 --round 1 --report codex:"$v_dir/nope.md" >/dev/null; v_rc=$?
+  check "verdict: a missing report exits 2 and writes nothing" "$v_rc/$(wc -l <"$v_root/metrics.jsonl" | tr -d ' ')" "2/$v_before"
+  vrun --verdict --hash c7a8 --round 1 --report other:"$v_dir/a.md" >/dev/null; v_rc=$?
+  check "verdict: an unknown engine id exits 2" "$v_rc" "2"
+  vrun --verdict --hash c7a9 --round 1 >/dev/null; v_rc=$?
+  check "verdict: no report exits 2" "$v_rc" "2"
+
+  # Size gate: a small prompt runs one engine, codex first.
+  head -c 100 /dev/zero | tr '\0' 'a' >"$v_dir/small.txt"
+  head -c 9000 /dev/zero | tr '\0' 'a' >"$v_dir/big.txt"
+  check "size gate: a small prompt with claude and codex runs codex alone" "$(vrun --engines-for --prompt-file "$v_dir/small.txt")" "codex"
+  check "size gate: a big prompt keeps every engine, in run order" "$(vrun --engines-for --prompt-file "$v_dir/big.txt")" "claude codex"
+  vrun --config set --single-engine-max-bytes 0 >/dev/null
+  check "size gate: 0 turns it off" "$(vrun --engines-for --prompt-file "$v_dir/small.txt")" "claude codex"
+  vrun --config set --single-engine-max-bytes 8000 --engine claude,gemini --codex-model gpt-a --claude-model opus-x --codex-effort medium --claude-effort max >/dev/null
+  check "size gate: without codex the first engine runs alone" "$(vrun --engines-for --prompt-file "$v_dir/small.txt")" "claude"
+  vrun --config set --engine codex --codex-model gpt-a --claude-model opus-x --codex-effort medium --claude-effort max >/dev/null
+  check "size gate: one configured engine is unchanged" "$(vrun --engines-for --prompt-file "$v_dir/small.txt")" "codex"
+  vrun --engines-for --prompt-file "$v_dir/none.txt" >/dev/null; v_rc=$?
+  check "size gate: a missing prompt file exits 2" "$v_rc" "2"
+  # The size is the plan text, never the shared context bundle after it.
+  { head -c 2000 /dev/zero | tr '\0' 'a'; printf '\nCONTEXT BUNDLE:\n'; head -c 30000 /dev/zero | tr '\0' 'b'; } >"$v_dir/bundled.txt"
+  vrun --config set --engine claude,codex --codex-model gpt-a --claude-model opus-x --codex-effort medium --claude-effort max >/dev/null
+  check "size gate: a small plan with a big bundle after it still runs one engine" "$(vrun --engines-for --prompt-file "$v_dir/bundled.txt")" "codex"
+  check "next-round with the small plan: a CRITICAL re-check stays on the one engine" "$(vrun --next-round --round 1 --item CRITICAL:change:incorporated --prompt-file "$v_dir/bundled.txt" | jq -c '.launch')" '["--engine codex --scope delta"]'
+  check "next-round with the big plan: a CRITICAL re-check goes to every engine" "$(vrun --next-round --round 1 --item CRITICAL:change:incorporated --prompt-file "$v_dir/big.txt" | jq -c '.launch')" '["--engine claude --scope delta","--engine codex --scope delta"]'
+  check "next-round without a prompt file is unchanged" "$(vrun --next-round --round 1 --item CRITICAL:change:incorporated | jq -c '.launch')" '["--engine claude --scope delta","--engine codex --scope delta"]'
+
+  # Config keys: on by default, patchable alone, kept by a full set, validated.
+  vrun --config set --engine claude,codex --codex-model gpt-a --claude-model opus-x --codex-effort medium --claude-effort max >/dev/null
+  check "config get: the three keys ship on" "$(vrun --config get | jq -c '[.single_engine_max_bytes, .plan_claude_effort, .verdict_record]')" '[8000,"medium",true]'
+  vrun --config set --single-engine-max-bytes 0 --plan-claude-effort inherit --verdict-record off >/dev/null
+  check "config set: the keys alone patch the file and keep the engines" "$(vrun --config get | jq -c '[.engine, .claude_model, .single_engine_max_bytes, .plan_claude_effort, .verdict_record]')" '["claude,codex","opus-x",0,"inherit",false]'
+  vrun --config set --engine claude,codex --codex-model gpt-b --claude-model opus-x --codex-effort medium --claude-effort max >/dev/null
+  check "config set: a full set without the keys keeps the saved ones" "$(vrun --config get | jq -c '[.codex_model, .single_engine_max_bytes, .plan_claude_effort, .verdict_record]')" '["gpt-b",0,"inherit",false]'
+  v_fresh="$tmp_home/cc7-fresh"
+  CROSSCHECK_STATE_DIR="$v_fresh" HOME="$tmp_home" "$run" --config set --single-engine-max-bytes 0 >/dev/null 2>&1 </dev/null; v_rc=$?
+  check "config set: the keys alone on a fresh install keep the default engine" "$v_rc/$(CROSSCHECK_STATE_DIR="$v_fresh" HOME="$tmp_home" "$run" --config get | jq -c '[.engine, .single_engine_max_bytes]')" '0/["codex",0]'
+  printf '{bad' >"$v_fresh/config.json"
+  CROSSCHECK_STATE_DIR="$v_fresh" HOME="$tmp_home" "$run" --config set --verdict-record off >/dev/null 2>&1 </dev/null; v_rc=$?
+  check "config set: the keys alone refuse a corrupt config and leave it untouched" "$v_rc/$(cat "$v_fresh/config.json")" "1/{bad"
+  CROSSCHECK_STATE_DIR="$v_fresh" HOME="$tmp_home" "$run" --config set --engine codex --codex-model gpt-a --claude-model opus-x --codex-effort medium --claude-effort max >/dev/null 2>&1 </dev/null; v_rc=$?
+  check "config set: a full set repairs a corrupt config with the defaults for the keys" "$v_rc/$(CROSSCHECK_STATE_DIR="$v_fresh" HOME="$tmp_home" "$run" --config get | jq -c '[.single_engine_max_bytes, .verdict_record]')" '0/[8000,true]'
+  vrun --config set --gemini-model x --verdict-record off >/dev/null; v_rc=$?
+  check "config set: the keys mixed with a gemini flag and no engine flags exit 2" "$v_rc/$(vrun --config get | jq -r '.verdict_record')" "2/false"
+  rm -rf "$tmp_home/cc7-env"
+  CROSSCHECK_STATE_DIR="$tmp_home/cc7-env" CROSSCHECK_MODEL=env-x CROSSCHECK_EFFORT=high HOME="$tmp_home" "$run" --config set --verdict-record off >/dev/null 2>&1 </dev/null
+  check "config set: keys alone on a fresh install do not save the env model or effort" "$(jq -c '[.codex_model, .codex_effort]' "$tmp_home/cc7-env/config.json")" '["default","medium"]'
+  printf '[]' >"$v_fresh/config.json"
+  CROSSCHECK_STATE_DIR="$v_fresh" HOME="$tmp_home" "$run" --config set --verdict-record off >/dev/null 2>&1 </dev/null; v_rc=$?
+  check "config set: the keys alone refuse a config that parses but is invalid" "$v_rc/$(cat "$v_fresh/config.json")" "1/[]"
+  vrun --config set --plan-claude-effort bogus >/dev/null; v_rc=$?
+  check "config set: a bad plan effort exits 2" "$v_rc" "2"
+  vrun --config set --verdict-record maybe >/dev/null; v_rc=$?
+  check "config set: a bad verdict_record exits 2" "$v_rc" "2"
+  vrun --config set --single-engine-max-bytes many >/dev/null; v_rc=$?
+  check "config set: a bad size exits 2" "$v_rc" "2"
+  vrun --config set --plan-claude-effort medium --single-engine-max-bytes 8000 --verdict-record on >/dev/null
+
+  # Plan effort: plan-review runs Claude at the plan effort, research keeps its own.
+  v_effort() { : >"$claude_args"; CROSSCHECK_STATE_DIR="$v_root" HOME="$tmp_home" PATH="$claude_stub:$PATH" "$run" --run --engine claude --mode "$1" --prompt-file "$prompt_file" >/dev/null 2>&1 </dev/null; grep -o -e '--effort [a-z]*' "$claude_args" | tail -n 1; }
+  check "plan effort: a plan-review run uses medium though the advisor is max" "$(v_effort plan-review)" "--effort medium"
+  check "plan effort: a research run keeps the advisor effort" "$(v_effort research)" "--effort max"
+  printf 'ROUND: 1. Audit this plan.\n\nPROPOSED PLAN:\nx\n' >"$v_dir/round.md"
+  : >"$claude_args"; CROSSCHECK_STATE_DIR="$v_root" HOME="$tmp_home" PATH="$claude_stub:$PATH" "$run" --run --engine claude --mode research --prompt-file "$v_dir/round.md" >/dev/null 2>&1 </dev/null
+  check "plan effort: a research run whose prompt opens with ROUND is a plan audit and uses medium" "$(grep -o -e '--effort [a-z]*' "$claude_args" | tail -n 1)" "--effort medium"
+  check "plan effort: the run line records the effort it ran at" "$(jq -r 'select(.type == "run" and .mode == "plan-review") | .effort' "$v_root/metrics.jsonl" | tail -n 1)" "medium"
+  vrun --config set --plan-claude-effort inherit >/dev/null
+  check "plan effort: inherit gives the advisor effort back" "$(v_effort plan-review)" "--effort max"
+  vrun --config set --plan-claude-effort medium >/dev/null
+
+  # Ticket key from the branch, on the run line.
+  mkdir -p "$v_repo" && git -C "$v_repo" init -q && git -C "$v_repo" symbolic-ref HEAD refs/heads/CC-9-some-work
+  (cd "$v_repo" && CROSSCHECK_STATE_DIR="$v_root" HOME="$tmp_home" PATH="$claude_stub:$PATH" "$v_run_abs" --run --engine claude --mode plan-review --prompt-file "$prompt_file" >/dev/null 2>&1 </dev/null)
+  check "ticket: the run line carries the key of the branch" "$(jq -r 'select(.type == "run") | .ticket // "none"' "$v_root/metrics.jsonl" | tail -n 1)" "CC-9"
+  git -C "$v_repo" symbolic-ref HEAD refs/heads/main
+  (cd "$v_repo" && CROSSCHECK_STATE_DIR="$v_root" HOME="$tmp_home" PATH="$claude_stub:$PATH" "$v_run_abs" --run --engine claude --mode plan-review --prompt-file "$prompt_file" >/dev/null 2>&1 </dev/null)
+  check "ticket: a branch without a key leaves the field out" "$(jq -r 'select(.type == "run") | .ticket // "none"' "$v_root/metrics.jsonl" | tail -n 1)" "none"
+  git -C "$v_repo" symbolic-ref HEAD refs/heads/someone/cc-9-lower-case
+  (cd "$v_repo" && CROSSCHECK_STATE_DIR="$v_root" HOME="$tmp_home" PATH="$claude_stub:$PATH" "$v_run_abs" --run --engine claude --mode plan-review --prompt-file "$prompt_file" >/dev/null 2>&1 </dev/null)
+  check "ticket: a lower-case key behind a prefix is upper-cased" "$(jq -r 'select(.type == "run") | .ticket // "none"' "$v_root/metrics.jsonl" | tail -n 1)" "CC-9"
+  git -C "$v_repo" symbolic-ref HEAD refs/heads/v3-16
+  (cd "$v_repo" && CROSSCHECK_STATE_DIR="$v_root" HOME="$tmp_home" PATH="$claude_stub:$PATH" "$v_run_abs" --run --engine claude --mode plan-review --prompt-file "$prompt_file" >/dev/null 2>&1 </dev/null)
+  check "ticket: a version-like branch name is not a key" "$(jq -r 'select(.type == "run") | .ticket // "none"' "$v_root/metrics.jsonl" | tail -n 1)" "none"
+
+  # --config check tests the effort being chosen, not the plan effort.
+  : >"$claude_args"
+  CROSSCHECK_STATE_DIR="$v_root" HOME="$tmp_home" PATH="$claude_stub:$PATH" "$run" --config check --engine claude --model opus-x --effort max >/dev/null 2>&1 </dev/null
+  check "plan effort: --config check passes the chosen effort to claude" "$(grep -c -e '--effort max' "$claude_args")" "1"
+
+  # --stats counts the verdicts of scoped rounds too.
+  printf '{"type":"verdict","ts":1,"hash":"d1","round":1,"engines":"codex","scope":"full","repo":"r","counts":{},"verdict":"approve"}\n{"type":"verdict","ts":2,"hash":"d1","round":2,"engines":"codex","scope":"delta","repo":"r","counts":{},"verdict":"another-round"}\n' >"$v_dir/verdicts.jsonl"
+  check "stats: verdicts of full and scoped rounds are both counted" "$(vrun --stats "$v_dir/verdicts.jsonl" | grep '^Veredictos del script')" "Veredictos del script: 2 (approve 1, otra ronda 1)"
+
+  # The skills: entry B in its own small skill, entry A without it.
+  check "skills: the research skill exists and is about 8 KB" "$([ -f "$plugin_root/skills/crosscheck-research/SKILL.md" ] && wc -c <"$plugin_root/skills/crosscheck-research/SKILL.md" | awk '{print ($1 >= 6000 && $1 <= 10000) ? "ok" : "size " $1}' || echo missing)" "ok"
+  check "skills: entry A no longer holds entry B" "$(grep -c '^## Entry point B' "$plugin_root/skills/crosscheck/SKILL.md")/$(grep -c 'crosscheck-research' "$plugin_root/skills/crosscheck/SKILL.md" | awk '{print ($1 >= 1) ? "points" : "silent"}')" "0/points"
+  check "skills: the descriptions are disjoint, A has no typed trigger and B carries the no-self-invocation guard" "$(sed -n '3p' "$plugin_root/skills/crosscheck/SKILL.md" | grep -c 'Two triggers')/$(sed -n '3p' "$plugin_root/skills/crosscheck-research/SKILL.md" | grep -c -F 'never invoke it on your own initiative')" "0/1"
+  check "skills: both skills name --verdict before --next-round" "$(for s in crosscheck crosscheck-research; do grep -n -o -e '--verdict' -e '--next-round' "$plugin_root/skills/$s/SKILL.md" | head -n 1 | grep -c -e '--verdict'; done | tr '\n' ' ')" "1 1 "
+  check "skills: both skills say a gated single engine that fails falls back to another one" "$(grep -c -i 'other engine of' "$plugin_root/skills/crosscheck/SKILL.md" "$plugin_root/skills/crosscheck-research/SKILL.md" | awk -F: '$2 >= 1 {n++} END {print n}')" "2"
+  check "skills: both skills use the verdict and the size gate" "$(grep -c -e '--verdict' -e '--engines-for' "$plugin_root/skills/crosscheck/SKILL.md" "$plugin_root/skills/crosscheck-research/SKILL.md" 2>/dev/null | awk -F: '$2 >= 2 {n++} END {print n}')" "2"
 
   check "selftest never reached an unstubbed agy" "$([ -s "$agy_sentinel_log" ] && cat "$agy_sentinel_log" || echo empty)" "empty"
 
@@ -6371,6 +6756,17 @@ case "${1:-}" in
   --next-round)
     shift
     cmd_next_round "$@"
+    exit $?
+    ;;
+  --verdict)
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
+    shift
+    cmd_verdict "$@"
+    exit $?
+    ;;
+  --engines-for)
+    shift
+    cmd_engines_for "$@"
     exit $?
     ;;
   --stats)

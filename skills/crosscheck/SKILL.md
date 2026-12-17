@@ -1,6 +1,6 @@
 ---
 name: crosscheck
-description: Get an independent second opinion on a finished Plan Mode plan, or on whatever's being discussed right now, from a Claude model run as a fresh-context read-only `claude -p`, from Codex CLI (a separate model, separate process, read-only view of the repo), from Gemini through the Antigravity CLI (`agy`), or from several of them in parallel, per the engine(s) the user chose in /crosscheck-setup. Two triggers, (1) a PreToolUse/ExitPlanMode hook in this plugin denies the tool call and asks you to invoke this skill after checking with the user, (2) the user types /crosscheck at any point in a conversation. Never invoke this on your own initiative outside of trigger (1)'s deny reason; it costs the user real time and model usage.
+description: Get an independent second opinion on a finished Plan Mode plan from a Claude model run as a fresh-context read-only `claude -p`, from Codex CLI (a separate model, separate process, read-only view of the repo), from Gemini through the Antigravity CLI (`agy`), or from several of them in parallel, per the engine(s) the user chose in /crosscheck-setup. One trigger: a PreToolUse/ExitPlanMode hook in this plugin denies the tool call and asks you to invoke this skill after checking with the user. An on-demand audit (the user typing /crosscheck, or a plan file a ticket runner wrote) is not this skill: it is the small crosscheck-research skill. Never invoke this on your own initiative outside of the deny reason; it costs the user real time and model usage.
 ---
 
 # Crosscheck
@@ -38,9 +38,10 @@ request actually is, assembling it into a self-contained prompt, launching
 the engine(s), and turning the raw report(s) into something worth showing the
 user.
 
-There are two independent entry points. Do not mix them up.
+This skill is entry A (a denied `ExitPlanMode`). On-demand audits are the
+`crosscheck-research` skill.
 
-## Step 0 (both entry points): read the config
+## Step 0: read the config
 
 Run, foreground (it's instant):
 
@@ -67,12 +68,11 @@ and `fable` for Claude; efforts `medium`, `high` for Gemini). The model value
 If it exits nonzero, the config file is corrupt or invalid. Do not try to fix
 it here and do not run any engine:
 
-- **Entry A:** tell the user the config is broken and that `/crosscheck-setup`
-  repairs it, ask the skip question (see "The skip question" below), and only
-  on their "No" run `crosscheck --skip --hash <hash>` and call
-  `ExitPlanMode` again. `--skip` never reads the config (it does not get past
-  the CRITICAL deny, see "CRITICAL deny" below).
-- **Entry B:** tell the user the same and stop. Nothing else to clean up.
+Tell the user the config is broken and that `/crosscheck-setup` repairs it,
+ask the skip question (see "The skip question" below), and only on their "No"
+run `crosscheck --skip --hash <hash>` and call `ExitPlanMode` again. `--skip`
+never reads the config (it does not get past the CRITICAL deny, see "CRITICAL
+deny" below).
 
 ## Entry point A: a Plan Mode `ExitPlanMode` call was denied
 
@@ -230,8 +230,18 @@ it yourself): `! crosscheck --skip --hash <hash> --manual`, or
       starts with its own `umask 077` (each call is a separate shell and does
       not inherit the previous one's umask).
 
-      **One engine** (`run_engines` has exactly one entry: `claude`, `codex`
-      or `gemini`): append to the same `Bash`
+      **Which engines.** With one entry in `run_engines`, that engine. With
+      two or more, end the prompt-writing call (bundle step included) with
+      `crosscheck --engines-for --prompt-file "$pf"` and then `printf '%s\n'
+      "$pf"`: it prints the engines to launch, all of `run_engines` or, for a
+      plan smaller than the configured `single_engine_max_bytes`, just one
+      (codex if configured, else the first). Launch exactly the ones it prints
+      and count those, never `run_engines`, below. Say in one line when it cut
+      the round to one engine.
+
+      **One engine** (one to launch: `claude`, `codex`
+      or `gemini`; with several configured, the call that wrote the prompt was
+      foreground, so this one is its own `Bash` call): append to the same `Bash`
       call from 3.b (bundle step included, so it sits inside the one
       backgrounded call):
       ```
@@ -244,20 +254,22 @@ it yourself): `! crosscheck --skip --hash <hash> --manual`, or
       heredoc write are near-instant; backgrounding the whole script just
       means the slow part (`--run`) doesn't block.
 
-      **Several engines** (`run_engines` from `crosscheck --config get` has
-      two or more entries, up to six with four Claude advisors, codex and
-      gemini; count `run_engines`, never `engines`): first ONE foreground `Bash` call
-      that does the 3.b work (the bundle step included) and ends with `printf '%s\n' "$pf"`, so the
+      **Several engines** (`--engines-for` printed two or more, up to six with
+      four Claude advisors, codex and gemini; count what it printed, never
+      `engines`): first ONE foreground `Bash` call
+      that does the 3.b work (the bundle step included) and ends with `--engines-for` and `printf '%s\n' "$pf"`, so the
       prompt file exists (and its path is known) before any engine starts:
       `--run` exits 2 if `--prompt-file` is missing or empty, so backgrounded
       calls that raced the write would fail intermittently. Then, **in the
-      same assistant message**, issue one `Bash` call per entry of
-      `run_engines` (each Claude advisor is its own call, `--engine claude2`
-      and so on) with `run_in_background: true`, in the order of `run_engines`
+      same assistant message**, issue one `Bash` call per engine
+      `--engines-for` printed (each Claude advisor is its own call, `--engine
+      claude2` and so on) with `run_in_background: true`, in the printed order
       (claude, claude2.., codex, gemini):
       `crosscheck --run --engine <engine> --mode plan-review --prompt-file
       <printed path> --hash <hash>`. Paste the printed path literally, it is a
-      different shell. `--run` writes the hash's state file for every engine
+      different shell. Plan audits run every Claude advisor at the configured
+      `plan_claude_effort` (default `medium`): name that effort in the
+      description, not the advisor's own. `--run` writes the hash's state file for every engine
       and each leaves it `reviewed`; the state file's `.artifact` points at
       whichever finished last, which is fine because every report path is
       shown to the user.
@@ -271,9 +283,26 @@ it yourself): `! crosscheck --skip --hash <hash> --manual`, or
       or denied tool calls, or saying the audit timed out and the answer is
       partial, is a degraded audit: say so at the top of that
       engine's findings, with the line's numbers.
-      Follow "Relaying a round's findings" below,
-      then "Recommending: one more round, or show the plan" to decide what
-      happens next. If a finding changes the plan, fix the root: the same defect in
+      Before relaying, run once, foreground, with every report that arrived
+      (the path of each `crosscheck-report:` line):
+      `crosscheck --verdict --hash <hash> --round N [--scope delta] --report
+      <engine>:<path> ...`. The script counts the severities itself and prints
+      `verdict: approve` (no CRITICAL or HIGH in any report) or `verdict:
+      another round`, and appends a `verdict` line to the metrics (counts per
+      engine, as the script read them). That line is not the findings record:
+      the relay and `--metrics-findings` below still happen on every round,
+      `approve` included. The verdict is the script's, in this order. On
+      `approve`: relay the findings, record them, fold the MEDIUMs and LOWs you
+      accept into the plan, and do not run `--next-round`; when the `Coverage:`
+      line leaves out a part that changed this round, that is the one case that
+      raises it to a scoped round (see "Recommending"). Otherwise state "I
+      recommend showing the plan now" and ask the usual question on the
+      denial of the edited plan. On `another round`: relay, record, then
+      `--next-round` (pass `--prompt-file` the path printed by the first call)
+      decides between a scoped round and showing the plan. An `unverified:`
+      line means a report may hold findings the count missed: read that report
+      yourself before relaying. Follow "Relaying a round's findings" below,
+      then "Recommending: one more round, or show the plan" for the rest. If a finding changes the plan, fix the root: the same defect in
       every instance inside the plan (each engine, mode, entry point, shell),
       not only the one cited. That is not license to add unrelated scope: an
       audit finding never widens the plan beyond what the request requires.
@@ -296,6 +325,10 @@ it yourself): `! crosscheck --skip --hash <hash> --manual`, or
         next to the engine's name (never the raw JSON, and never "the engine
         failed" alone), and tell the user to run `/crosscheck-setup` for that
         engine. Do not retry it with another model: that decision is theirs.
+      - **The size gate ran one engine and it failed:** launch the first other engine of
+        `run_engines` once (same prompt file, same hash) before the
+        all-failed path below, and say so. A gated round never ends unaudited
+        because the one engine it picked was down.
       - If every configured engine failed (Codex not installed, not logged
         in, timed out, `claude -p` failed or returned nothing, `agy` missing,
         etc.), do not leave the
@@ -322,9 +355,7 @@ without that answer); then call `ExitPlanMode` again.
 
 ## Relaying a round's findings
 
-Applies to every `plan-review` run, round 1 and every round after it. (Entry
-point B, `/crosscheck`'s `research` mode, does not use this format except for
-a plan audit round; see its own section below.)
+Applies to every `plan-review` run, round 1 and every round after it.
 
 Post the findings as plain chat text, one numbered block per finding,
 **strictly in descending severity order: CRITICAL, HIGH, MEDIUM, LOW.** Within
@@ -448,13 +479,24 @@ Runs once per round, immediately after "Relaying a round's findings" above,
 and before calling `ExitPlanMode` again. When the round relayed any CRITICAL
 or HIGH, run it even when nothing was incorporated (same plan text, same
 hash) and state the answer; skip it only when nothing was incorporated and no
-CRITICAL or HIGH came up.
+CRITICAL or HIGH came up. After `verdict: approve` it is skipped too (state "I
+recommend showing the plan now" and ask the question on the denial of the edited
+plan), with one exception: a `Coverage:` line that leaves out a part this round
+changed raises the round to a scoped one without `--next-round`, run as
+`--run --engine <e> --mode plan-review --scope delta` for each engine
+`--engines-for` printed for this prompt file.
+
+After `verdict: another round` with an `unverified:` line that names a missing
+`Coverage:` line or a timeout, and a report you read yourself that gives no
+HIGH to pass, `--next-round` would say `show` with nothing launched: do not
+follow that. Run a scoped round on that engine again (the first other engine of
+`run_engines` when the size gate had picked it alone).
 
 **The next step comes from the command, not from your judgment.** Run one
 foreground `Bash` call:
 
 ```
-crosscheck --next-round --round <completed> --scoped-streak <S> \
+crosscheck --next-round --round <completed> --scoped-streak <S> --prompt-file <printed path> \
   --item HIGH:process:incorporated --item MEDIUM:change:rejected ...
 ```
 
@@ -517,8 +559,6 @@ Only two of the old rules still apply, and only in one direction each:
   `scoped`, ask BEFORE calling `ExitPlanMode`, with `AskUserQuestion`,
   "another round on the same plan" or "show the plan", recommended option
   first; on "Otra ronda" run that round on the same hash.
-- (b) Entry B (no hash, no `ExitPlanMode`): ask the same two-option question
-  with `AskUserQuestion` and launch nothing without the user's "Otra ronda".
 - (c) Overrides: when the answer is `show` and the user still says "Otra
   ronda", launch the `full` set for the configured engine(s), one `--run` per
   entry of `run_engines` (`--engine claude`, `--engine claude2`.., `--engine codex`, `--engine gemini`). When the
@@ -549,72 +589,14 @@ and the "show the plan" option label MUST start with "No" (for example `No,
 mostrar el plan`); that answer is what lets `crosscheck --skip --hash <new
 hash>` run. Label "otra ronda" differently (it must not start with "No").
 
-## Entry point B: the user typed `/crosscheck`
+## Entry B (on demand): moved
 
-No hash, no gating, nothing blocked. This is a standalone request for a
-second opinion on whatever's live in the conversation right now. Run Step 0
-first.
-
-1. In one `Bash` call (same reasoning as A.3: no `Write` tool, the same
-   quoted-and-unique heredoc delimiter so the request text can't be
-   interpreted as shell input), get the scratch dir and write a
-   self-contained description of what to investigate:
-   ```
-   umask 077
-   tmp="$(crosscheck --tmp-dir)"
-   pf="$tmp/request-<random-token>.md"
-   cat > "$pf" <<'CROSSCHECK_REQUEST_<random-token>'
-   <a self-contained description of what to investigate, in your own words,
-   not a copy-paste of the user's last message: if the last message alone
-   isn't enough to hand to someone with no other context, it isn't enough
-   for the auditor either.>
-
-   SCOPE:
-   <one line on what's actually in scope for this question, and, if it
-   matters, one line on what's explicitly not: research mode has the same
-   scope-discipline rule as plan-review, it should investigate what was
-   asked, not wander into unrelated refactors it notices along the way.>
-   CROSSCHECK_REQUEST_<random-token>
-   ```
-   `<random-token>` is one fixed string you pick (not `$$`, which differs per
-   shell). When the request names files or backticked symbols (always for a
-   plan-audit round), add the bundle step of A.3.b right after the heredoc:
-   `crosscheck --bundle --plan-file "$pf" >>"$pf"`, plus `--prior-report` for a
-   scoped round. End the call with `printf '%s\n' "$pf"` when `run_engines` has
-   two or more entries. Then launch by engine exactly as in A.3.c, with `--mode research` and
-   **no `--hash` on any command**: this mode never touches plan state. Every
-   `--run --engine <claude|claude2..4|codex|gemini>` goes in the background.
-
-2. Wait for the results. `research_instructions` (see `hooks/crosscheck.sh`)
-   returns structured evidence, current behavior, data flow, a minimal
-   implementation, tests, edge cases/risks, open questions, not
-   severity-ranked findings against a plan. Do not force it into the
-   "Relaying a round's findings" format above: there's no plan to incorporate
-   into, no accept/reject decision, and no round to recommend continuing or
-   stopping. Preserve the auditor's own structure instead, and only present
-   items in severity order where the auditor itself classified them that way
-   (typically within "Edge cases and risks"). With several engines, give one answer
-   with that same structure, merging the reports and marking where the
-   engines disagreed. A report ending with a `crosscheck: ` line about failed
-   or denied tool calls, or about a timeout with a partial answer, is
-   degraded: say so with its numbers.
-
-   **Exception, a plan audit round:** when the request carries a `ROUND:`
-   line and `PRIOR ROUNDS` (the shape Doer sends) and the reports carry
-   severities, relay it in the "Relaying a round's findings" format
-   (findings by severity, `Kind:` line included; severity from the auditor,
-   status from what you did with each finding), then run the same
-   `--next-round` call with the same streak (see "Recommending"), following
-   decision step (b). A scoped round there is every entry of `launch`, each
-   as `crosscheck --run <entry> --mode research --prompt-file "$pf"` (the
-   entry already carries `--scope delta`; still no `--hash`),
-   and the prompt needs a line starting with `CHANGES SINCE LAST ROUND:`. A
-   plan round whose reports carry no severities is not a plan-audit round:
-   keep the behavior above, no `--next-round`.
-
-3. **On failure:** if some engines failed and at least one worked, use the
-   ones that worked and say which failed. If every engine failed, report the failure and why, and stop: there
-   is no hash, so no `--skip` and no `ExitPlanMode`.
+Moved to the `crosscheck-research` skill (small, self-contained: config, request
+file, bundle, launch, relay, verdict). When the user typed `/crosscheck` or asked
+for an on-demand audit with no Plan Mode hash, invoke `crosscheck-research` and
+follow it; do not run this skill's entry A steps for it. A caller that wants only
+entry B (a ticket runner auditing a plan file) should invoke `crosscheck-research`
+directly and never load this one.
 
 ## Notes
 

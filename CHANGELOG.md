@@ -2,6 +2,36 @@
 
 All notable changes to Plan Mode Crosscheck. Follows SemVer.
 
+## 3.18.0
+
+A cheaper audit run and a verdict a script can check. Everything here is on by
+default and `crosscheck --config set` turns each part back.
+
+- **Verdict from the script.** `crosscheck --verdict --round N --report
+  ENGINE:PATH ...` counts the severities of every report and prints `approve`
+  (no CRITICAL or HIGH) or `another round`. It fails closed on a report with
+  more `Kind:` lines than findings read, or a partial timeout answer, and it
+  always writes a `verdict` line next to `metrics.jsonl` (a type of its own, so
+  the gate, stats and dream keep reading one `findings` line per round).
+  `--stats` shows how many verdicts the script gave. `verdict_record` off keeps
+  the verdict but writes nothing.
+- **Entry B in its own skill.** On-demand audits are the small
+  `crosscheck-research` skill (about 7 KB, self-contained). The Plan Mode skill
+  loses that entry and its description no longer claims `/crosscheck` typed by
+  hand.
+- **One engine for a small plan.** A plan prompt under `single_engine_max_bytes`
+  (default 8000, counted before the context bundle, `0` = off) runs one engine,
+  codex if configured, else the first; `--engines-for` prints the engines and
+  `--next-round --prompt-file` keeps scoped rounds on it. If it fails the skill
+  launches the next engine.
+- **Medium effort for plan audits.** `plan_claude_effort` (default `medium`,
+  `inherit` gives each advisor its own back) sets every Claude advisor's effort
+  in plan audits, including a research run whose prompt opens with `ROUND:`.
+  The run line records it with `cost_usd`.
+- **Ticket key on every run line.** `ticket` comes from the branch (`CC-7` from
+  `CC-7-some-work`), so a cost sum can pick one ticket's runs.
+- **`--config set` for the three keys alone**, and a full `set` keeps them.
+
 ## 3.17.0
 
 The selftest passes under the stock macOS bash 3.2 and checks it on every run.

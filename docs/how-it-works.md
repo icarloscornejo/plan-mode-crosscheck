@@ -17,10 +17,11 @@ small state file for that hash:
 Because the hook never runs an audit itself, it returns in a fraction of a
 second every time. There's nothing to wait on.
 
-**Skill** (`skills/crosscheck/SKILL.md`, invoked by Claude after the deny, or
-by you via `/crosscheck`): assembles the actual request (the plan plus the
-original task, or whatever's live in the conversation for a manual
-`/crosscheck`), runs the engines in the background via the `Bash` tool, waits
+**Skills** (`skills/crosscheck/SKILL.md`, invoked by Claude after the deny; and
+`skills/crosscheck-research/SKILL.md`, small and self-contained, for an
+on-demand audit via `/crosscheck-research`): assemble the actual request (the
+plan plus the original task, or whatever's live in the conversation for an
+on-demand one), runs the engines in the background via the `Bash` tool, waits
 for the result, and relays the findings to you in its own words rather than
 dumping the raw report. On the plan-review path, a successful run marks that
 plan's hash `reviewed`, which is what lets the next `ExitPlanMode` call
