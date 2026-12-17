@@ -2687,6 +2687,19 @@ cmd_tmp_dir() {
 # --- self-test: exercises the hash-state machine, --run in both modes
 # against a stubbed codex, --skip, --tmp-dir, argument validation, and
 # state-root resolution. No real Codex call, no ChatGPT auth needed. ---
+# Runs the whole selftest once more under the system bash (3.2 on a stock Mac)
+# so a bash 4+ only construct fails the gate on any machine. The inner run
+# carries CROSSCHECK_SELFTEST_INNER and never recurses. CROSSCHECK_SYSBASH is a
+# test seam for the selftest's own checks of this function.
+selftest_sysbash() {
+  local sb="${CROSSCHECK_SYSBASH:-/bin/bash}"
+  [ -z "${CROSSCHECK_SELFTEST_INNER:-}" ] || return 0
+  [ -x "$sb" ] || return 0
+  [ "$sb" != "$BASH" ] || return 0
+  echo "selftest: second pass under $sb"
+  CROSSCHECK_SELFTEST_INNER=1 "$sb" "$0" --selftest
+}
+
 run_selftest() {
   local failures=0 tmp_home
   # Drop any real CLAUDE_CONFIG_DIR / CROSSCHECK_STATE_DIR inherited from the
@@ -4546,7 +4559,7 @@ TIMEOUT_K_EOF
   check "gemini argv: never --dangerously-skip-permissions" "$(printf '%s' "$gem_argv_flat" | grep -c -F -e 'dangerously-skip-permissions')" "0"
   check "gemini argv: no plan text and no request text" "$(grep -c -e 'gemplan-secret-marker' -e 'PROPOSED PLAN' -e 'gemrequest' "$agy_dir/argv.last" 2>/dev/null)" "0"
   check "gemini argv: the prompt names the task file path" "$(grep -c -F -- "Read the file $gem_task_path" "$agy_dir/argv.last" 2>/dev/null)" "1"
-  check "gemini task file: it lives under the state tmp dir in a gemini.* directory" "$(case "$gem_task_path" in "$gem_root/state/tmp/gemini."*/task.md) echo yes ;; *) echo "no:$gem_task_path" ;; esac)" "yes"
+  check "gemini task file: it lives under the state tmp dir in a gemini.* directory" "$([[ "$gem_task_path" == "$gem_root/state/tmp/gemini."*/task.md ]] && echo yes || echo "no:$gem_task_path")" "yes"
   check "gemini task file: the stub saw the assembled task with the plan" "$(grep -c 'gemplan-secret-marker' "$agy_dir/task.copy" 2>/dev/null)" "1"
   check "gemini task file: mode 0600 and its directory 0700" "$(cat "$agy_dir/file.mode" 2>/dev/null)/$(cat "$agy_dir/dir.mode" 2>/dev/null)" "600/700"
   check "gemini task file: the last line is the READ-CHECK nonce, after the closing ---" "$(tail -n 2 "$agy_dir/task.copy" | sed -E 's/READ-CHECK: [0-9a-f]{32}/READ-CHECK: NONCE/' | paste -sd'|' -)" "---|READ-CHECK: NONCE"
@@ -5239,8 +5252,8 @@ MM_CLAUDE_EOF
   check "CHANGELOG has a 3.10.0 entry that mentions agy" "$(awk '/^## 3\.10\.0/{f=1; next} /^## /{f=0} f' "$changelog_md" 2>/dev/null | grep -c -F 'agy' | awk '{print ($1 > 0) ? "yes" : "no"}')" "yes"
   check "how-it-works says shell is denied for Gemini" "$(tr -s '[:space:]' ' ' <"$(dirname "$run")/../docs/how-it-works.md" 2>/dev/null | grep -q -F 'denies every shell command' && echo yes || echo no)" "yes"
   check "plugin.json version equals the CHANGELOG top entry" "$(jq -r '.version' "$plugin_json" 2>/dev/null)" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')"
-  check "the CHANGELOG top entry is 3.16.1" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.16.1"
-  check "the README badge says 3.16.1" "$(grep -c -F 'badge/version-3.16.1-' "$readme_md" 2>/dev/null)" "1"
+  check "the CHANGELOG top entry is 3.17.0" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.17.0"
+  check "the README badge says 3.17.0" "$(grep -c -F 'badge/version-3.17.0-' "$readme_md" 2>/dev/null)" "1"
   # 55. Context bundle (`--bundle`): the files and symbols a plan names, cut to
   #     the relevant lines, inside the git root and nothing else.
   local bundle_state="$tmp_home/bundle-state" bundle_repo="$tmp_home/bundle-repo" bundle_plan="$tmp_home/bundle-plan.md" bundle_out bundle_index
@@ -5690,6 +5703,22 @@ MM_CLAUDE_EOF
   check "a failed analyzer call writes its cause to the local report" "$dr_rc/$(grep -c -x 'dream_error: analyzer quota rate limited' "$d2_root/dreams/2026-06-03.md" 2>/dev/null)/$(d2_branches)" "1/1/1"
 
   check "selftest never reached an unstubbed agy" "$([ -s "$agy_sentinel_log" ] && cat "$agy_sentinel_log" || echo empty)" "empty"
+
+  # The second pass under /bin/bash: a stub stands in for it (seam
+  # CROSSCHECK_SYSBASH), recording its argv and exiting with its first line.
+  local sb_stub="$tmp_home/sysbash-stub" sb_rc
+  printf '#!/bin/sh\necho "$CROSSCHECK_SELFTEST_INNER $*" >"%s.args"\nexit "$(cat "%s.rc")"\n' "$sb_stub" "$sb_stub" >"$sb_stub"
+  chmod +x "$sb_stub"
+  printf '3' >"$sb_stub.rc"
+  sb_rc="$(unset CROSSCHECK_SELFTEST_INNER; CROSSCHECK_SYSBASH="$sb_stub" selftest_sysbash >/dev/null 2>&1; echo $?)"
+  check "sysbash pass: it reruns --selftest once under /bin/bash and returns its exit code" "$sb_rc/$(cat "$sb_stub.args" 2>/dev/null)" "3/1 $0 --selftest"
+  rm -f "$sb_stub.args"
+  sb_rc="$(CROSSCHECK_SELFTEST_INNER=1 CROSSCHECK_SYSBASH="$sb_stub" selftest_sysbash >/dev/null 2>&1; echo $?)"
+  check "sysbash pass: the inner run never reruns itself" "$sb_rc/$([ -e "$sb_stub.args" ] && echo ran || echo none)" "0/none"
+  sb_rc="$(unset CROSSCHECK_SELFTEST_INNER; CROSSCHECK_SYSBASH="$tmp_home/no-such-bash" selftest_sysbash >/dev/null 2>&1; echo $?)"
+  check "sysbash pass: no /bin/bash means no second pass" "$sb_rc/$([ -e "$sb_stub.args" ] && echo ran || echo none)" "0/none"
+  sb_rc="$(unset CROSSCHECK_SELFTEST_INNER; CROSSCHECK_SYSBASH="$BASH" selftest_sysbash >/dev/null 2>&1; echo $?)"
+  check "sysbash pass: already running under it means no second pass" "$sb_rc" "0"
 
   rm -rf "$tmp_home"
   echo
@@ -6284,7 +6313,9 @@ Hash de este plan: ${hash}. ExitPlanMode no se va a permitir para este texto exa
 case "${1:-}" in
   --selftest)
     run_selftest
-    exit $?
+    selftest_rc=$?
+    selftest_sysbash || selftest_rc=1
+    exit "$selftest_rc"
     ;;
   --run)
     mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null

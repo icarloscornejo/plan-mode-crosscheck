@@ -2,6 +2,17 @@
 
 All notable changes to Plan Mode Crosscheck. Follows SemVer.
 
+## 3.17.0
+
+The selftest passes under the stock macOS bash 3.2 and checks it on every run.
+
+- **bash 3.2 fix.** One selftest check parsed a `case` inside `$( )` wrongly
+  under bash 3.2 and failed; it is now a `[[ ]]` test. No bash 4+ construct
+  remains in the scripts.
+- **Second pass.** `--selftest` reruns itself once under `/bin/bash` when it
+  exists and is not the bash already running, so a bash 4 only construct fails
+  the gate on any Mac.
+
 ## 3.16.1
 
 The nightly dream learns from real days, and says why audits failed.
