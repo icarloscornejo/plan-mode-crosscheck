@@ -80,13 +80,18 @@ find out; you're never blocked indefinitely.
   CLAUDE.md, skills, plugins, hooks or MCP servers, so no recursion into this
   plugin) and `--tools Read,Grep,Glob` (no Bash, Edit or Write), a fresh
   context and your normal Claude login. It is read-only by tool restriction,
-  not by an OS sandbox.
+  not by an OS sandbox. For a plan that spans repos, the git roots of the
+  sibling repos the prompt names (`../x/...`, absolute or `~/` paths) are added
+  with `--add-dir`, never your home directory, a dot folder or the state dir.
 - **Gemini** runs the Antigravity CLI read-only (`--mode plan --sandbox`;
   `--disable-slash-commands` is not used because `agy` then ignores
   `--mode plan`). `agy` only reads the directory you launched from and its own
   task directory, so when you launch from a subdirectory of a git repo the
   repo root is added as well (never `/`, never your home directory, and paths
-  a task names outside that root stay denied, with the path in the log). A
+  a task names outside that root and its sibling repos stay denied, with the
+  path in the log; sibling repos the task names are added too, as for Claude).
+  A denied read is told to be survivable: the model continues and names the
+  denied path in its Coverage line. A
   quota error (429) marks Gemini skipped until the time `agy` gives, and later
   rounds skip it without calling `agy`. A Codex usage limit that names its
   reset time does the same for Codex (delete `state/codex-skip-until` to try

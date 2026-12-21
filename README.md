@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-3.18.0-0071e3">
+  <img alt="Version" src="https://img.shields.io/badge/version-3.19.0-0071e3">
   <img alt="Claude Code" src="https://img.shields.io/badge/Claude%20Code-plugin-D97757?logo=anthropic&logoColor=white">
   <img alt="Engines" src="https://img.shields.io/badge/engines-Claude%20%7C%20Codex%20%7C%20Gemini-1d1d1f">
   <img alt="Read-only" src="https://img.shields.io/badge/auditors-read--only-5FA04E">
@@ -114,6 +114,15 @@ Gemini engines are not isolated like Codex: Claude is read-only because it
 only gets `Read`, `Grep` and `Glob`, and `agy` still loads your own MCP
 servers, extensions and rule files, since it has no flag to turn them off.
 Details in [How it works](docs/how-it-works.md#how-isolated-each-engine-is).
+
+**A plan that spans several repos.** Claude and Gemini only see the repo you
+launched from, so when the plan or its context bundle names a path in a
+sibling git repo (`../drvr/src/a.sh`, an absolute path or `~/...`, in a repo
+that sits next to the launch repo), that repo's git root is passed to both as a
+read-only extra dir (`--add-dir`). Never your home directory, a repo under a
+dot folder such as `~/.claude-in`, or the state directory; at most 8 repos. No
+new config key. If Gemini still has a read denied, it is told to carry on and
+name the denied path in its Coverage line.
 
 ## Troubleshooting
 

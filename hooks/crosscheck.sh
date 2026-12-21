@@ -494,6 +494,38 @@ record_failed_run() {
       round:$round, hash:(if $hash == "" then null else $hash end), repo:$repo} + $extra' 2>/dev/null)"
 }
 
+# Read-only extra dirs for a plan that spans repos: the git roots of the sibling
+# repos (same parent folder as the cwd's git root) that the text names by a
+# ../relative, absolute or ~/ path, one per line. Never $HOME, a repo under a
+# dot folder (~/.claude-in, the state dir), the cwd root itself or a repo that
+# holds the task dir. shortcut: siblings only and at most 8, upgrade if plans
+# name repos that live elsewhere. $1 = task dir ("" for none), $2 = the text.
+sibling_repo_roots() {
+  command -v git >/dev/null 2>&1 || return 0
+  local cwd_root parent home_physical task_physical="" token path dir root count=0 seen=$'\n'
+  cwd_root="$(git rev-parse --show-toplevel 2>/dev/null)" || cwd_root="$PWD"
+  cwd_root="$(cd "$cwd_root" 2>/dev/null && pwd -P)" || return 0
+  parent="$(dirname -- "$cwd_root")"
+  home_physical="$(cd "$HOME" 2>/dev/null && pwd -P)"
+  [ -z "$1" ] || task_physical="$(cd "$1" 2>/dev/null && pwd -P)"
+  while IFS= read -r token; do
+    [ "$count" -lt 8 ] || break
+    path="$(printf '%s' "$token" | sed -E 's/:[0-9]+(-[0-9]+)?$//; s/[.:]+$//')"
+    case "$path" in "~/"*) path="$HOME/${path#\~/}" ;; ../*) path="$cwd_root/$path" ;; /*) ;; *) continue ;; esac
+    dir="$path"
+    while [ ! -d "$dir" ]; do dir="$(dirname -- "$dir")"; [ "$dir" != "/" ] || continue 2; done
+    root="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || continue
+    root="$(cd "$root" 2>/dev/null && pwd -P)" || continue
+    [ "$(dirname -- "$root")" = "$parent" ] || continue
+    { [ "$root" != "$cwd_root" ] && [ "$root" != "$home_physical" ]; } || continue
+    case "$root" in */.*) continue ;; esac
+    case "$task_physical/" in "$root"/*) continue ;; esac
+    case "$STATE_ROOT/" in "$root"/*) continue ;; esac
+    case "$seen" in *$'\n'"$root"$'\n'*) continue ;; esac
+    seen="$seen$root"$'\n'; count=$(( count + 1 )); printf '%s\n' "$root"
+  done < <(printf '%s\n' "$2" | tr '[:space:]`"'"'"'(),;<>[]{}|' '\n' | awk '/^(\.\.\/|\/|~\/)/ && !seen[$0]++' | head -n 300)
+}
+
 # Claude twin of run_codex. Args: $1 instructions, $2 request body, $3 budget
 # seconds, $4 file to write claude's stdout to, $5 timeout binary, $6 model id,
 # $7 effort. Prompt over stdin, never argv, for the same reason as run_codex.
@@ -510,8 +542,12 @@ run_claude() {
   printf -- '--- %s run (claude) ---\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" >>"$STDERR_LOG_FILE" 2>/dev/null
   local -a model_args=()
   [ "$model" = "$MODEL_DEFAULT" ] || model_args=(--model "$model")
+  local -a dir_args=()
+  local sibling_root
+  while IFS= read -r sibling_root; do dir_args+=(--add-dir "$sibling_root"); done < <(sibling_repo_roots "" "$task")
   printf '%s' "$task" | "$timeout_bin" "$budget" claude -p \
     --safe-mode \
+    ${dir_args[@]+"${dir_args[@]}"} \
     ${model_args[@]+"${model_args[@]}"} \
     --effort "$effort" \
     --output-format json \
@@ -533,7 +569,7 @@ gemini_read_check_instructions="The last line of the task file you were told to 
 # any shell command the model tries (even a plain `ls`) and ends the turn with
 # an empty reply. Allow rules for read-only commands did not fix it alone and
 # let the model read paths outside the repo, so the model is told not to try.
-gemini_no_shell_instructions="Inspect the repository only with your file reading and search tools. Do not run any shell or terminal command at all: in this run every shell command is denied and ends your review with no answer."
+gemini_no_shell_instructions="Inspect the repository only with your file reading and search tools. Do not run any shell or terminal command at all: in this run every shell command is denied and ends your review with no answer. If a file read is denied, do not stop: continue with what you can read and name each denied path in your Coverage line."
 
 # agy's `--output-format json` usage, normalized to the repo contract
 # (`input_tokens` = ALL input, cached part included). agy counts cache reads
@@ -638,8 +674,9 @@ skip_until() {
 run_gemini() {
   local task_dir="$1" task_path="$2" budget="$3" out_file="$4" timeout_bin="$5" model="$6" effort="$7" rc
   local -a root_args=()
-  local repo_root
+  local repo_root sibling_root
   if repo_root="$(gemini_cwd_repo_root "$task_dir")"; then root_args=(--add-dir "$repo_root"); fi
+  while IFS= read -r sibling_root; do root_args+=(--add-dir "$sibling_root"); done < <(sibling_repo_roots "$task_dir" "$(cat -- "$task_path")")
   local -a print_timeout_args=()
   if [[ "$budget" =~ ^[0-9]+$ ]] && [ $((10#$budget)) -ge 2 ]; then
     local print_timeout=$(( 10#$budget - 30 ))
@@ -3096,6 +3133,7 @@ case "$mode" in
     emit_json ERROR "" '{"error":"print timeout reached","finished_reason":"print_timeout"}'
     exit 3 ;;
   deniedread) emit_json SUCCESS "" '{"denied_actions":[{"action":"read_file","path":"/x/denied.txt"},{"action":"command"}]}' ;;
+  deniedread_ok) emit_json SUCCESS "$nonce_line"$'\n'"$finding_body" '{"denied_actions":[{"action":"read_file","path":"/x/denied.txt"}]}' ;;
   deniednopath) emit_json SUCCESS "" '{"denied_actions":[{"action":"read_file"}]}' ;;
   quota)
     echo "error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h9m50s." >&2
@@ -3844,6 +3882,37 @@ AGY_STUB_EOF
   check "claude got the prompt via stdin" "$(grep -c 'PROPOSED PLAN:' "$claude_stdin" 2>/dev/null)" "1"
   check "claude did NOT receive the prompt via argv" "$(grep -c 'PROPOSED PLAN:' "$claude_args" 2>/dev/null)" "0"
   check "--engine claude never invoked codex" "$([ -s "$capture_file" ] && echo yes || echo no)" "no"
+
+  # 37a. A plan that spans several repos: the sibling git repos it names reach
+  #      claude as read-only extra dirs. Fake layout: vault (cwd), drvr and
+  #      nexus (named), .dotrepo (named, hidden), elsewhere (named, not a
+  #      sibling), plain (named, not a repo). Never HOME, never the state dir.
+  local three_root="$tmp_home/three" three_prompt="$tmp_home/three-prompt.md" three_hash="threerepoclaude1"
+  if command -v git >/dev/null 2>&1; then
+    mkdir -p "$three_root/vault/src" "$three_root/drvr/src" "$three_root/nexus/lib" "$three_root/.dotrepo" "$three_root/plain" "$tmp_home/elsewhere"
+    local three_repo
+    for three_repo in "$three_root/vault" "$three_root/drvr" "$three_root/nexus" "$three_root/.dotrepo" "$tmp_home/elsewhere"; do git init -q "$three_repo"; done
+    three_root="$(cd "$three_root" && pwd -P)"
+    local three_run
+    three_run="$(cd "$(dirname "$run")" && pwd -P)/$(basename "$run")"
+    printf 'x' >"$three_root/drvr/src/a.sh"; printf 'x' >"$three_root/nexus/lib/b.sh"; printf 'x' >"$three_root/plain/c.txt"
+    printf 'ROUND: 1\n\nORIGINAL REQUEST:\nread ../drvr/src/a.sh:12 and %s/nexus/lib/b.sh and %s/.dotrepo/x and %s/elsewhere/y and %s/plain/c.txt and %s/vault/src/z\n\nPROPOSED PLAN:\nplan\n' \
+      "$three_root" "$three_root" "$tmp_home" "$three_root" "$three_root" >"$three_prompt"
+    : >"$claude_args"
+    ( cd "$three_root/vault/src" && HOME="$tmp_home" PATH="$timeout_shim:$claude_stub:$stub_bin:$PATH" "$three_run" --run --engine claude --mode plan-review --prompt-file "$three_prompt" --hash "$three_hash" >/dev/null 2>&1 )
+    check "claude 3 repos: the sibling repo named by a relative path is added" "$(grep -c -F -- "--add-dir $three_root/drvr " "$claude_args")" "1"
+    check "claude 3 repos: the sibling repo named by an absolute path is added" "$(grep -c -F -- "--add-dir $three_root/nexus " "$claude_args")" "1"
+    check "claude 3 repos: exactly two extra roots" "$(grep -o -F -- '--add-dir' "$claude_args" | wc -l | tr -d ' ')" "2"
+    check "claude 3 repos: never HOME, a hidden repo, a non-sibling or a non-repo" "$(grep -c -F -e "--add-dir $tmp_home " -e '.dotrepo' -e 'elsewhere' -e 'plain' "$claude_args")" "0"
+    check "claude 3 repos: the cwd repo is not added again" "$(grep -c -F -e "--add-dir $three_root/vault " "$claude_args")" "0"
+    check "claude 3 repos: still read-only tools" "$(grep -c -F -- '--tools Read,Grep,Glob' "$claude_args")" "1"
+    : >"$claude_args"
+    printf 'ROUND: 1\n\nORIGINAL REQUEST:\nread %s/nexus/lib/b.sh\n\nPROPOSED PLAN:\nplan\n' "$three_root" >"$three_prompt.abs"
+    HOME="$tmp_home" PATH="$timeout_shim:$claude_stub:$stub_bin:$PATH" "$run" --run --engine claude --mode plan-review --prompt-file "$three_prompt.abs" --hash "${three_hash}b" >/dev/null 2>&1
+    check "claude 3 repos: a run whose cwd has none of the named repos as siblings adds nothing" "$(grep -c -F -- '--add-dir' "$claude_args")" "0"
+  else
+    echo "  skip  claude 3-repo checks (git not found)"
+  fi
 
   # 37b. Claude alone must not need codex on PATH. Only meaningful when
   #      stripping codex's directory leaves jq and timeout resolvable.
@@ -5026,16 +5095,22 @@ TIMEOUT_K_EOF
     agy_mode ok
     ( cd "$repo_a/sub" && run="$run_absolute" GEM_PROMPT="$dirs_prompt" gem_run --hash 9e1a0101 >/dev/null 2>&1 )
     check "gemini add-dir: the git root of the cwd is added" "$(grep -c -x -F -- "$repo_a" "$agy_dir/add_dirs.log")" "1"
-    check "gemini add-dir: a named path outside the root (another repo) is never added" "$(grep -c -F -e "$repo_b" -e 'repo-b' "$agy_dir/add_dirs.log")" "0"
+    check "gemini add-dir: a sibling repo the task names is added" "$(grep -c -x -F -- "$repo_b" "$agy_dir/add_dirs.log")" "1"
     check "gemini add-dir: the cwd itself is not added when it is not the root" "$(grep -c -x -F -- "$repo_a/sub" "$agy_dir/add_dirs.log")" "0"
     check "gemini add-dir: a non-git directory and /etc are never added" "$(grep -c -e "plain-dir" -e '^/etc' "$agy_dir/add_dirs.log")" "0"
-    check "gemini add-dir: only the task dir and the cwd root are added" "$(wc -l <"$agy_dir/add_dirs.log" | tr -d ' ')" "2"
+    check "gemini add-dir: only the task dir, the cwd root and the named sibling are added" "$(wc -l <"$agy_dir/add_dirs.log" | tr -d ' ')" "3"
     check "gemini add-dir: still read-only flags" "$(tr '\n' ' ' <"$agy_dir/argv.last" | grep -c -F -e '--mode plan --sandbox')" "1"
     mkdir -p "$tmp_home/below-home"
     ( cd "$tmp_home/below-home" && run="$run_absolute" GEM_PROMPT="$dirs_prompt" gem_run --hash 9e1a0108 >/dev/null 2>&1 )
     check "gemini add-dir: HOME is never added even when it is a git repo" "$(grep -c -x -F -e "$home_physical" -e "$tmp_home" "$agy_dir/add_dirs.log")" "0"
     ( cd "$repo_a" && run="$run_absolute" GEM_PROMPT="$dirs_prompt" gem_run --hash 9e1a0109 >/dev/null 2>&1 )
-    check "gemini add-dir: a cwd that is already the root adds only the task dir" "$(wc -l <"$agy_dir/add_dirs.log" | tr -d ' ')" "1"
+    check "gemini add-dir: a cwd that is already the root adds the task dir and the named sibling" "$(wc -l <"$agy_dir/add_dirs.log" | tr -d ' ')" "2"
+    #     A 3-repo plan: both named siblings reach agy, never HOME or the rest.
+    ( cd "$three_root/vault/src" && run="$run_absolute" GEM_PROMPT="$three_prompt" gem_run --hash 9e1a0110 >/dev/null 2>&1 )
+    check "gemini 3 repos: the two named sibling repos are added" "$(grep -c -x -F -e "$three_root/drvr" -e "$three_root/nexus" "$agy_dir/add_dirs.log")" "2"
+    check "gemini 3 repos: the cwd root is added once" "$(grep -c -x -F -- "$three_root/vault" "$agy_dir/add_dirs.log")" "1"
+    check "gemini 3 repos: never HOME, a hidden repo, a non-sibling or a non-repo" "$(grep -c -F -x -e "$home_physical" -e "$three_root/.dotrepo" -e "$tmp_home/elsewhere" -e "$three_root/plain" "$agy_dir/add_dirs.log")" "0"
+    check "gemini 3 repos: task dir, cwd root and two siblings, nothing else" "$(wc -l <"$agy_dir/add_dirs.log" | tr -d ' ')" "4"
     rm -rf "$tmp_home/.git"
   else
     echo "  skip  gemini add-dir checks (git not found)"
@@ -5046,6 +5121,14 @@ TIMEOUT_K_EOF
   gem_run --hash 9e1a0102 >/dev/null 2>"$gem_err"
   check "gemini denied read: the reason names the actions and the path" "$(grep -c -F 'denied: command,read_file; paths: /x/denied.txt' "$gem_err")" "1"
   check "gemini denied read: the log names the path" "$(grep -c -F '/x/denied.txt' "$gem_root/logs/crosscheck.log")" "1"
+  #     One denied read must not end the turn: told to carry on, the model answers,
+  #     and the report is published with the degraded caveat.
+  check "gemini denied read: the task tells agy to carry on and name the denied path in Coverage" "$(tr -s '[:space:]' ' ' <"$agy_dir/task.masked" | grep -c -F 'If a file read is denied, do not stop: continue with what you can read and name each denied path in your Coverage line')" "1"
+  agy_mode deniedread_ok
+  gem_out="$(gem_run --hash 9e1a0111 2>"$gem_err")"
+  gem_rc=$?
+  check "gemini denied read: an answer after the denial is a non-empty published report" "$gem_rc/$(gem_state 9e1a0111)/$(printf '%s' "$gem_out" | grep -c 'gemini stub finding')" "0/reviewed/1"
+  check "gemini denied read: the report carries the degraded caveat" "$(printf '%s' "$gem_out" | grep -c '1 tool actions were denied')" "1"
   agy_mode deniednopath
   gem_run --hash 9e1a0103 >/dev/null 2>"$gem_err"
   check "gemini denied read: no path from agy says so" "$(grep -c -F 'denied: read_file; agy gave no path' "$gem_err")" "1"
@@ -5482,8 +5565,8 @@ MM_CLAUDE_EOF
   check "CHANGELOG has a 3.10.0 entry that mentions agy" "$(awk '/^## 3\.10\.0/{f=1; next} /^## /{f=0} f' "$changelog_md" 2>/dev/null | grep -c -F 'agy' | awk '{print ($1 > 0) ? "yes" : "no"}')" "yes"
   check "how-it-works says shell is denied for Gemini" "$(tr -s '[:space:]' ' ' <"$(dirname "$run")/../docs/how-it-works.md" 2>/dev/null | grep -q -F 'denies every shell command' && echo yes || echo no)" "yes"
   check "plugin.json version equals the CHANGELOG top entry" "$(jq -r '.version' "$plugin_json" 2>/dev/null)" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')"
-  check "the CHANGELOG top entry is 3.18.0" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.18.0"
-  check "the README badge says 3.18.0" "$(grep -c -F 'badge/version-3.18.0-' "$readme_md" 2>/dev/null)" "1"
+  check "the CHANGELOG top entry is 3.19.0" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.19.0"
+  check "the README badge says 3.19.0" "$(grep -c -F 'badge/version-3.19.0-' "$readme_md" 2>/dev/null)" "1"
   # 55. Context bundle (`--bundle`): the files and symbols a plan names, cut to
   #     the relevant lines, inside the git root and nothing else.
   local bundle_state="$tmp_home/bundle-state" bundle_repo="$tmp_home/bundle-repo" bundle_plan="$tmp_home/bundle-plan.md" bundle_out bundle_index

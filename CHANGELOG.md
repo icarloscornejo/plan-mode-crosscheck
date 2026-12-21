@@ -2,6 +2,21 @@
 
 All notable changes to Plan Mode Crosscheck. Follows SemVer.
 
+## 3.19.0
+
+A plan that spans several repos is now readable by the Claude and Gemini
+engines, not only Codex. No new config key.
+
+- **Sibling repos as read-only extra dirs.** When the prompt (plan or context
+  bundle) names a file in another git repo that sits next to the launch repo
+  (`../drvr/src/a.sh`, an absolute or `~/` path), its git root goes to `claude
+  -p` and to `agy` as `--add-dir`, at most 8. Never your home directory, a repo
+  under a dot folder (`~/.claude-in`), the state directory or the task
+  directory.
+- **A denied read no longer ends Gemini's turn empty.** The task now tells it
+  to continue with what it can read and to name each denied path in its
+  Coverage line.
+
 ## 3.18.0
 
 A cheaper audit run and a verdict a script can check. Everything here is on by
