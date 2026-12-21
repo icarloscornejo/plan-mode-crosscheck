@@ -3351,21 +3351,16 @@ AGY_STUB_EOF
 
   # 15. codex missing from PATH -> `--run` fails clearly rather than hanging
   #     or silently producing an empty report.
-  local codex_real_path safe_path
-  codex_real_path="$(command -v codex 2>/dev/null)"
-  safe_path="$PATH"
-  if [ -n "$codex_real_path" ]; then
-    local codex_dir IFS=':' d
-    codex_dir="$(dirname "$codex_real_path")"
-    safe_path=""
-    for d in $PATH; do
-      [ "$d" = "$codex_dir" ] && continue
-      safe_path="${safe_path:+$safe_path:}$d"
-    done
-    # `local IFS` above lasts for the whole selftest, and later checks rely on
-    # word splitting (`wait $pids`, `$(seq ...)`): restore the default.
-    IFS=$' \t\n'
-  fi
+  #     Every folder with a codex goes, not only the first: a second codex
+  #     further down PATH would run for real with the empty HOME and wait on a login.
+  local safe_path="" IFS=':' d
+  for d in $PATH; do
+    [ -x "$d/codex" ] && continue
+    safe_path="${safe_path:+$safe_path:}$d"
+  done
+  # `local IFS` above lasts for the whole selftest, and later checks rely on
+  # word splitting (`wait $pids`, `$(seq ...)`): restore the default.
+  IFS=$' \t\n'
   out="$(HOME="$tmp_home" PATH="$safe_path" "$run" --run --mode research --prompt-file "$research_prompt" 2>&1 >/dev/null)"
   rc=$?
   check "--run with no codex on PATH exits nonzero" "$([ "$rc" -ne 0 ] && echo yes || echo no)" "yes"
