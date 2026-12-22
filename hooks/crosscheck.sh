@@ -90,6 +90,10 @@
 # a broken Codex install never blocks Plan Mode, keeping "what happens on
 # failure" as a decision the smart layer makes, not one buried in bash.
 #
+# Unattended mode: with CROSSCHECK_UNATTENDED=1 in the hook's own environment,
+# the deny orders the audit without a question and only the reports `--run`
+# saved for the round's random id can open the gate (see unattended_gate).
+#
 # Manual verification: run `crosscheck.sh --selftest` (see run_selftest below).
 set -uo pipefail
 
@@ -2120,6 +2124,8 @@ cmd_skip() {
     echo "crosscheck --skip: cannot create state directory $STATE_DIR" >&2
     return 1
   fi
+  local manual_hint=" If the answer-capturing hook is not working, the USER can type: ! crosscheck --skip --hash $hash --manual"
+  if unattended_on; then manual=0; manual_hint=""; fi
   if [ "$manual" -eq 1 ]; then
     decided_by="manual"
     log "plan hash=$hash skip requested with --manual (no user-answer token)"
@@ -2127,7 +2133,7 @@ cmd_skip() {
     decided_by="user-answer@$answered_at"
   else
     log "plan hash=$hash skip refused: no user answer on record"
-    echo "crosscheck --skip: refused, no user answer on record for hash $hash. Ask the user with AskUserQuestion, with [crosscheck:skip:$hash] in the question text and an option labeled \"No\" for skipping the audit; skip only runs after they pick it. If the answer-capturing hook is not working, the USER can type: ! crosscheck --skip --hash $hash --manual" >&2
+    echo "crosscheck --skip: refused, no user answer on record for hash $hash. Ask the user with AskUserQuestion, with [crosscheck:skip:$hash] in the question text and an option labeled \"No\" for skipping the audit; skip only runs after they pick it.$manual_hint" >&2
     return 3
   fi
   if ! write_plan_state "$hash" "skipped" "" "$decided_by"; then
@@ -2194,13 +2200,15 @@ cmd_accept_critical() {
   # Same rule as --skip: only the user's own answer (or their typed --manual)
   # can accept CRITICAL findings. Checked after the "nothing to accept" cases
   # so a token is never spent on a no-op.
+  local manual_hint=" If the answer-capturing hook is not working, the USER can type: ! crosscheck --accept-critical --hash $hash --manual"
+  if unattended_on; then manual=0; manual_hint=" In unattended mode accepting does not open the plan."; fi
   if [ "$manual" -eq 1 ]; then
     decided_by="manual"
   elif answered_at="$(consume_token accept "$hash")"; then
     decided_by="user-answer@$answered_at"
   else
     log "plan hash=$hash accept-critical refused: no user answer on record"
-    echo "crosscheck --accept-critical: refused, no user answer on record for hash $hash. Ask the user with AskUserQuestion, with [crosscheck:accept:$hash] in the question text and an option labeled \"Aceptar tal cual\"; it only runs after they pick it. If the answer-capturing hook is not working, the USER can type: ! crosscheck --accept-critical --hash $hash --manual" >&2
+    echo "crosscheck --accept-critical: refused, no user answer on record for hash $hash. Ask the user with AskUserQuestion, with [crosscheck:accept:$hash] in the question text and an option labeled \"Aceptar tal cual\"; it only runs after they pick it.$manual_hint" >&2
     return 3
   fi
   # Tied to the exact findings record (round and its ts): a later round, or a
@@ -2967,6 +2975,337 @@ selftest_sysbash() {
   CROSSCHECK_SELFTEST_INNER=1 "$sb" "$0" --selftest
 }
 
+# --- Unattended mode (CROSSCHECK_UNATTENDED=1). Called by run_selftest, whose
+# check, give_answer, failures, tmp_home and run it uses. Alone:
+# `--selftest unattended`.
+selftest_unattended() {
+  local u_dir="$tmp_home/unattended" u_root u_mode=1 u_out u_rc u_dec u_reason u_id u_first u_i
+  local u_bin="$tmp_home/unattended/bin" u_run plugin_root old_path="$PATH"
+  u_run="$(cd "$(dirname "$run")" && pwd -P)/$(basename "$run")"
+  plugin_root="$(dirname "$(dirname "$u_run")")"
+  u_root="$u_dir/root"
+  mkdir -p "$u_bin" "$u_root"
+
+  # The script under test and the fakes start from `env bash`: make that the
+  # bash running this selftest, so the bash 3.2 pass really covers them.
+  ln -s "$BASH" "$u_bin/bash"
+  # Fake engines: answer with $u_dir/<engine>.txt. FAIL exits 1. HOLD signals
+  # on a FIFO and waits on another one, then answers a clean report.
+  cat >"$u_bin/claude" <<'U_CLAUDE_EOF'
+#!/usr/bin/env bash
+cat >/dev/null
+answer="$(cat "$U_DIR/claude.txt")"
+[ "$answer" != "FAIL" ] || exit 1
+if [ "$answer" = "HOLD" ]; then
+  echo started >"$U_DIR/started"
+  read -r _ <"$U_DIR/release"
+  answer="$(cat "$U_DIR/clean.txt")"
+fi
+printf '%s\n' "$answer"
+U_CLAUDE_EOF
+  cat >"$u_bin/codex" <<'U_CODEX_EOF'
+#!/usr/bin/env bash
+cat >/dev/null
+[ "$(cat "$U_DIR/codex.txt")" != "FAIL" ] || exit 1
+jq -Rsc '{type:"item.completed", item:{type:"agent_message", text:.}}' "$U_DIR/codex.txt"
+U_CODEX_EOF
+  chmod +x "$u_bin/claude" "$u_bin/codex"
+  PATH="$u_bin:$PATH"
+
+  local u_clean=$'No findings.\n\nCoverage: the whole plan'
+  local u_high=$'1. [HIGH] broken thing\nKind: change\n\nCoverage: the whole plan'
+  local u_minor=$'1. [MEDIUM] small thing\nKind: change\n2. [LOW] tiny thing\nKind: change\n\nCoverage: the whole plan'
+  printf '%s' "$u_clean" >"$u_dir/clean.txt"
+
+  u_config() { CROSSCHECK_STATE_DIR="$u_root" HOME="$tmp_home" "$u_run" --config set --engine claude,codex --codex-model gpt-a --claude-model opus-x --codex-effort medium --claude-effort medium >/dev/null 2>&1 </dev/null; }
+  u_config
+
+  # $1 = payload. Sets u_out, u_rc, u_dec (allow|deny|block), u_reason, u_id.
+  u_payload() {
+    u_out="$(printf '%s' "$1" | CROSSCHECK_UNATTENDED="$u_mode" CROSSCHECK_STATE_DIR="$u_root" HOME="$tmp_home" "$u_run" 2>"$u_dir/hook.err")"
+    u_rc=$?
+    u_reason="$(printf '%s' "$u_out" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)"
+    if [ "$u_rc" -eq 2 ]; then u_dec=block
+    elif [ -z "$u_out" ]; then u_dec=allow
+    else u_dec="$(printf '%s' "$u_out" | jq -r '.hookSpecificOutput.permissionDecision // "?"')"; fi
+    u_id="$(printf '%s' "$u_reason" | sed -n 's/.*Hash de este plan: \([0-9a-f]*\)\..*/\1/p')"
+  }
+  # $1 = plan text, $2 = session id
+  u_hook() {
+    u_payload "$(jq -nc --arg plan "$1" --arg s "$2" --arg cwd "$tmp_home" \
+      '{hook_event_name:"PreToolUse", tool_name:"ExitPlanMode", session_id:$s, tool_input:{plan:$plan, planFilePath:"/plans/p.md"}, cwd:$cwd}')"
+  }
+  # $1 = engine, $2 = id, $3 = what the fake engine answers
+  u_engine() {
+    printf '%s' "$3" >"$u_dir/$1.txt"
+    printf 'the plan\n' >"$u_dir/prompt.txt"
+    U_DIR="$u_dir" CROSSCHECK_STATE_DIR="$u_root" HOME="$tmp_home" "$u_run" --run --engine "$1" --mode plan-review --prompt-file "$u_dir/prompt.txt" --hash "$2" >/dev/null 2>&1 </dev/null
+  }
+  u_round() { u_engine claude "$1" "$2"; u_engine codex "$1" "$3"; }
+  u_has() { case "$u_reason" in *"$1"*) echo yes ;; *) echo no ;; esac; }
+  # The CLI as the session runs it, with the mode on. Sets u_rc, u_out (stderr).
+  u_cli() {
+    u_out="$(CROSSCHECK_UNATTENDED=1 CROSSCHECK_STATE_DIR="$u_root" HOME="$tmp_home" "$u_run" "$@" 2>&1 >/dev/null </dev/null)"
+    u_rc=$?
+  }
+  u_answer_no() { give_answer "CROSSCHECK_STATE_DIR=$u_root" skip "$1" "No, saltear"; }
+  # $1 = plan text, $2 = session: three rounds with a HIGH, ending on the stop deny.
+  u_three_high() {
+    u_hook "$1" "$2"
+    for u_i in 1 2 3; do
+      u_round "$u_id" "$u_high" "$u_clean"
+      u_hook "$1" "$2"
+    done
+  }
+
+  check "unattended: a child env bash is the bash under test" "$(printf '#!/usr/bin/env bash\necho "$BASH_VERSION"\n' >"$u_dir/ver" && chmod +x "$u_dir/ver" && "$u_dir/ver")" "$BASH_VERSION"
+
+  # U1 first deny orders the audit
+  u_hook "plan one" s1
+  check "unattended first call: denies" "$u_dec" "deny"
+  check "unattended first call: names the mode and round 1" "$(u_has 'MODO DESATENDIDO')/$(u_has 'Ronda 1 de 3')/$(u_has 'Unattended mode')" "yes/yes/yes"
+  check "unattended first call: no question to the user" "$(u_has 'sin AskUserQuestion')/$(u_has 'Si/No')" "yes/no"
+  check "unattended first call: carries an id" "${#u_id}" "16"
+
+  # U2 clean round
+  u_round "$u_id" "$u_clean" "$u_clean"
+  check "unattended clean round: both runs succeeded" "$(jq -r 'select(.type == "run") | .status' "$u_root/metrics.jsonl" 2>/dev/null | grep -c success)" "2"
+  u_hook "plan one" s1
+  check "unattended clean round: allows" "$u_dec" "allow"
+  check "unattended clean round: logs who answered" "$(grep -c 'engines=claude,codex' "$u_root/logs/crosscheck.log")" "1"
+  u_hook "plan one" s1
+  check "unattended clean round: the same text again is allowed" "$u_dec" "allow"
+
+  # U3 MEDIUM and LOW folded in
+  u_hook "plan minor" s3
+  u_round "$u_id" "$u_minor" "$u_clean"
+  u_hook "plan minor, folded in" s3
+  check "unattended MEDIUM folded in: allows with no new round" "$u_dec" "allow"
+
+  # U4 HIGH needs another round
+  u_hook "plan high" s4
+  u_first="$u_id"
+  u_round "$u_id" "$u_high" "$u_clean"
+  u_hook "plan high, fixed" s4
+  check "unattended HIGH: denies and counts it" "$u_dec/$(u_has 'HIGH 1')/$(u_has 'Ronda 2 de 3')" "deny/yes/yes"
+  check "unattended HIGH: the next round has a new id" "$([ -n "$u_id" ] && [ "$u_id" != "$u_first" ] && echo new || echo same)" "new"
+  u_round "$u_id" "$u_clean" "$u_clean"
+  u_hook "plan high, fixed" s4
+  check "unattended HIGH: a clean second round allows" "$u_dec" "allow"
+
+  # U5 third round
+  u_three_high "plan stuck" s5
+  check "unattended third round: denies, stop and ask, never skip" "$u_dec/$(u_has 'No saltees')/$(u_has 'conductor')/$(u_has "[crosscheck:skip:$u_id]")" "deny/yes/yes/yes"
+  u_round "$u_id" "$u_clean" "$u_clean"
+  u_hook "plan stuck" s5
+  check "unattended third round: a clean fourth audit is still denied" "$u_dec/$(u_has 'No saltees')" "deny/yes"
+
+  # U6 failing engines
+  u_hook "plan half" s6a
+  u_round "$u_id" FAIL "$u_clean"
+  u_hook "plan half" s6a
+  check "unattended one engine fails: the other's clean round allows" "$u_dec" "allow"
+  u_hook "plan none" s6b
+  u_first="$u_id"
+  u_round "$u_id" FAIL FAIL
+  u_hook "plan none" s6b
+  check "unattended all fail: denies with each error, same id" "$u_dec/$(u_has 'claude:')/$(u_has 'codex:')/$([ "$u_id" = "$u_first" ] && echo same || echo new)" "deny/yes/yes/same"
+  u_round "$u_id" "$u_high" "$u_clean"
+  u_hook "plan none" s6b
+  check "unattended all fail: the failure was not counted as a round" "$(u_has 'Ronda 2 de 3')" "yes"
+  u_round "$u_id" "$u_clean" "$u_clean"
+  u_hook "plan none" s6b
+  check "unattended all fail: a clean retry allows" "$u_dec" "allow"
+  u_hook "plan lone" s6c
+  u_engine codex "$u_id" FAIL
+  u_hook "plan lone" s6c
+  check "unattended lone engine fails: says to launch the others" "$u_dec/$(u_has 'Ningun engine respondio')/$(u_has 'otros engines')" "deny/yes/yes"
+  u_engine claude "$u_id" "$u_clean"
+  u_hook "plan lone" s6c
+  check "unattended lone engine fails: another engine's clean report allows" "$u_dec" "allow"
+
+  # U7 skip and accept need an answer
+  local u_old u_new u_case
+  u_hook "plan skip" s7
+  CROSSCHECK_STATE_DIR="$u_root" HOME="$tmp_home" "$u_run" --metrics-findings --hash "$u_id" --round 1 --engines codex --finding CRITICAL:codex >/dev/null 2>&1 </dev/null
+  for u_case in "--skip" "--skip --manual" "--accept-critical" "--accept-critical --manual"; do
+    u_cli $u_case --hash "$u_id"
+    check "unattended $u_case without an answer: refused, no --manual hint" "$u_rc/$(printf '%s' "$u_out" | grep -c -e '--manual')" "3/0"
+  done
+  CROSSCHECK_STATE_DIR="$u_root" HOME="$tmp_home" "$u_run" --skip --manual --hash "$u_id" >/dev/null 2>&1 </dev/null
+  u_hook "plan skip" s7
+  check "unattended: a --manual skip run without the variable opens nothing" "$u_dec" "deny"
+
+  # An answer given for one text never opens an edited one.
+  u_three_high "plan t1" s7b
+  u_old="$u_id"
+  u_answer_no "$u_old"
+  u_hook "plan t2" s7b
+  u_new="$u_id"
+  u_cli --skip --hash "$u_new"
+  check "unattended edit after the answer: new id, its skip is refused" "$u_dec/$([ "$u_new" != "$u_old" ] && echo new || echo same)/$u_rc" "deny/new/3"
+  u_hook "plan t3" s7b
+  u_old="$u_new"
+  u_hook "plan t4" s7b
+  u_answer_no "$u_old"
+  u_cli --skip --hash "$u_old"
+  u_hook "plan t4" s7b
+  check "unattended edit before the answer: stays denied" "$u_dec/$(u_has 'No saltees')" "deny/yes"
+  u_old="$u_id"
+  u_answer_no "$u_old"
+  u_cli --skip --hash "$u_old"
+  u_hook "plan t5" s7b
+  check "unattended edit after --skip: stays denied" "$u_rc/$u_dec/$(u_has 'No saltees')" "0/deny/yes"
+  u_answer_no "$u_id"
+  u_cli --skip --hash "$u_id"
+  u_hook "plan t5" s7b
+  check "unattended: a real No opens the text it was given for" "$u_dec" "allow"
+  u_hook "next plan" s7b
+  check "unattended: the next plan starts at round 1" "$u_dec/$(u_has 'Ronda 1 de 3')" "deny/yes"
+  u_round "$u_id" "$u_clean" "$u_clean"
+  u_hook "next plan" s7b
+  check "unattended: and passes with a clean round" "$u_dec" "allow"
+
+  # U8 no shared pass
+  u_hook "shared plan" sA
+  u_round "$u_id" "$u_clean" "$u_clean"
+  u_hook "shared plan" sA
+  check "unattended: session A passes" "$u_dec" "allow"
+  u_hook "shared plan" sB
+  check "unattended: session B with the same text is denied" "$u_dec" "deny"
+  u_hook "another plan" sA
+  check "unattended: a new plan after a pass is denied" "$u_dec" "deny"
+  u_round "$u_id" "$u_high" "$u_clean"
+  u_hook "another plan" sA
+  u_hook "shared plan" sA
+  check "unattended: going back to the passed text is denied" "$u_dec" "deny"
+
+  # U9 what the session claims does not count
+  u_hook "claimed" s9a
+  CROSSCHECK_STATE_DIR="$u_root" HOME="$tmp_home" "$u_run" --metrics-findings --hash "$u_id" --round 1 --engines codex >/dev/null 2>&1 </dev/null
+  u_hook "claimed" s9a
+  check "unattended: a typed zero-findings record does not pass" "$u_dec" "deny"
+  printf '%s' "$u_clean" >"$u_dir/typed.md"
+  CROSSCHECK_STATE_DIR="$u_root" HOME="$tmp_home" "$u_run" --record --engine claude --mode plan-review --report-file "$u_dir/typed.md" --hash "$u_id" >/dev/null 2>&1 </dev/null
+  u_hook "claimed" s9a
+  check "unattended: a --record report does not pass" "$u_dec" "deny"
+  u_hook "altered" s9b
+  u_engine claude "$u_id" "$u_clean"
+  echo extra >>"$u_root/$(jq -r --arg id "$u_id" 'select(.type == "run" and .hash == $id) | .report' "$u_root/metrics.jsonl" 2>/dev/null)"
+  u_hook "altered" s9b
+  check "unattended: an altered report does not pass" "$u_dec" "deny"
+  u_hook "junk line" s9c
+  printf '"%s"\n' "$u_id" >>"$u_root/metrics.jsonl"
+  u_round "$u_id" "$u_high" "$u_clean"
+  u_hook "junk line" s9c
+  check "unattended: a non-object metrics line does not hide a HIGH" "$u_dec/$(u_has 'HIGH 1')" "deny/yes"
+
+  # U10 running engine, and the paths that fail open when attended
+  u_hook "plan running" s10
+  mkfifo "$u_dir/started" "$u_dir/release"
+  # The job also writes "started" when it ends, so a run that never reaches the
+  # fake engine fails the check instead of blocking the selftest.
+  { u_engine claude "$u_id" HOLD; echo ended >"$u_dir/started"; } &
+  local u_pid=$! u_signal
+  u_signal="$(cat "$u_dir/started")"
+  u_engine codex "$u_id" "$u_clean"
+  u_hook "plan running" s10
+  check "unattended engine still running: denies with wait" "$u_dec/$(u_has 'Espera')" "deny/yes"
+  if [ "$u_signal" = "started" ]; then
+    echo go >"$u_dir/release"
+    cat "$u_dir/started" >/dev/null
+  fi
+  wait "$u_pid"
+  u_hook "plan running" s10
+  check "unattended engine finished: allows" "$u_dec" "allow"
+
+  u_root="$u_dir/paths"
+  mkdir -p "$u_root/state"
+  touch "$u_root/state/DISABLED"
+  u_hook "plan disabled" p1
+  check "unattended: DISABLED does not allow" "$u_dec" "deny"
+  rm -f "$u_root/state/DISABLED"
+  u_hook "" p2
+  check "unattended: an empty plan is denied" "$u_dec/$(u_has 'vacio')" "deny/yes"
+  u_hook "plan nosession" ""
+  check "unattended: no session_id denies, names it, orders no audit" "$u_dec/$(u_has 'session_id')/$(u_has 'No audites')" "deny/yes/yes"
+  u_root="$u_dir/nulls"
+  u_hook "plan nulls" p3
+  for u_i in "$u_root"/state/plan-unattended-*.state; do
+    [ ! -f "$u_i" ] || printf '{"ask":null,"rounds":null}' >"$u_i"
+  done
+  u_hook "plan nulls" p3
+  check "unattended: a state file with null fields is round 1" "$u_dec/$(u_has 'Ronda 1 de 3')" "deny/yes"
+  if [ "$(id -u)" -ne 0 ]; then
+    u_root="$u_dir/readonly"
+    mkdir -p "$u_root/state" "$u_root/logs"
+    chmod 500 "$u_root/state"
+    u_hook "plan readonly" p4
+    check "unattended: unwritable state denies, names it, orders no audit" "$u_dec/$(u_has 'estado')/$(u_has 'No audites')" "deny/yes/yes"
+    chmod 700 "$u_root/state"
+  fi
+  local nojq="$u_dir/nojq" tool
+  mkdir -p "$nojq"
+  for tool in env mkdir dirname find cat grep wc tail mv rm date tr head cut sed; do
+    ln -s "$(command -v "$tool")" "$nojq/$tool"
+  done
+  ln -s "$BASH" "$nojq/bash"
+  local u_path="$PATH"
+  PATH="$nojq"
+  u_payload '{"hook_event_name":"PreToolUse","tool_name":"ExitPlanMode","session_id":"p5","tool_input":{"plan":"x"}}'
+  local nojq_exit="$u_dec"
+  u_payload '{"hook_event_name":"PostToolUse","tool_name":"AskUserQuestion","tool_input":{}}'
+  PATH="$u_path"
+  check "unattended without jq: ExitPlanMode blocks with exit 2, AskUserQuestion does not" "$nojq_exit/$u_rc" "block/0"
+  check "unattended without jq: says why on stderr" "$(PATH="$nojq"; printf '{"tool_name": "ExitPlanMode"}' | CROSSCHECK_UNATTENDED=1 CROSSCHECK_STATE_DIR="$u_root" HOME="$tmp_home" "$u_run" 2>&1 >/dev/null | grep -c jq)" "1"
+
+  # U11 mode off: byte-identical to 3.19.0
+  local golden_pending="048dfc2345a37d8fc47dd68c3f299826b4beaee429aa7cf66f294f4d38ceea6f"
+  local golden_critical="e3a1d147d5166ae91e09719dccc47bcbccbdccca942c169c9a5889f9565b1a28"
+  # $1 = plan text, rest of the payload from $2 (a jq object)
+  u_off_sha() {
+    local more="${2:-}"
+    [ -n "$more" ] || more='{}'
+    jq -nc --arg plan "$1" --arg cwd "$tmp_home" --argjson more "$more" \
+      '{hook_event_name:"PreToolUse", tool_name:"ExitPlanMode", session_id:"off", tool_input:({plan:$plan} + $more), cwd:$cwd}' \
+      | env ${u_mode:+CROSSCHECK_UNATTENDED="$u_mode"} CROSSCHECK_STATE_DIR="$u_root" HOME="$tmp_home" "$u_run" | shasum -a 256 | cut -d' ' -f1
+  }
+  local crit_hash
+  crit_hash="$(printf '%s' 'golden critical plan' | shasum -a 256 | cut -c1-16)"
+  for u_mode in "" 0 true; do
+    u_root="$u_dir/off-$u_mode"
+    check "mode off (${u_mode:-unset}): pending deny is byte-identical" "$(u_off_sha 'golden plan')" "$golden_pending"
+    CROSSCHECK_STATE_DIR="$u_root" HOME="$tmp_home" "$u_run" --record --engine claude --mode plan-review --report-file "$u_dir/clean.txt" --hash "$crit_hash" >/dev/null 2>&1 </dev/null
+    CROSSCHECK_STATE_DIR="$u_root" HOME="$tmp_home" "$u_run" --metrics-findings --hash "$crit_hash" --round 1 --engines codex --finding CRITICAL:codex >/dev/null 2>&1 </dev/null
+    check "mode off (${u_mode:-unset}): CRITICAL deny is byte-identical" "$(u_off_sha 'golden critical plan')" "$golden_critical"
+  done
+
+  # U12 the session cannot turn the mode on
+  u_mode=""
+  u_root="$u_dir/forge"
+  u_config
+  jq '. + {unattended: true, CROSSCHECK_UNATTENDED: "1"}' "$u_root/config.json" >"$u_root/config.tmp" && mv "$u_root/config.tmp" "$u_root/config.json"
+  CROSSCHECK_STATE_DIR="$u_root" HOME="$tmp_home" "$u_run" --config set --unattended 1 >/dev/null 2>&1 </dev/null
+  mkdir -p "$u_root/state"
+  printf '{"ask":"0123456789abcdef","rounds":0}' >"$u_root/state/plan-unattended-0123456789abcdef.state"
+  u_cli --skip --hash 0123456789abcdef
+  check "the session cannot turn the mode on: same deny as mode off" "$(u_off_sha 'golden plan' '{"unattended":true}')" "$golden_pending"
+
+  # Documentation
+  u_doc() { tr -s '[:space:]' ' ' <"$plugin_root/$1" 2>/dev/null | grep -q -F -- "$2" && echo yes || echo no; }
+  local phrase
+  for phrase in "## Unattended mode" "MODO DESATENDIDO" "crosscheck:skip:" "AskUserQuestion" "conductor" "--manual"; do
+    check "SKILL.md unattended names: $phrase" "$(awk '/^## Unattended mode/{f=1; print; next} /^## /{f=0} f' "$plugin_root/skills/crosscheck/SKILL.md" | tr -s '[:space:]' ' ' | grep -q -F -- "$phrase" && echo yes || echo no)" "yes"
+  done
+  check "README names CROSSCHECK_UNATTENDED" "$(u_doc README.md CROSSCHECK_UNATTENDED)" "yes"
+  check "README says DISABLED is ignored in this mode" "$(u_doc README.md 'is ignored in unattended mode')" "yes"
+  check "configuration.md names CROSSCHECK_UNATTENDED" "$(u_doc docs/configuration.md CROSSCHECK_UNATTENDED)" "yes"
+  check "how-it-works.md states the trust limit" "$(u_doc docs/how-it-works.md 'not deliberate forgery')" "yes"
+  check "CHANGELOG 3.20.0 names CROSSCHECK_UNATTENDED" "$(awk '/^## 3\.20\.0/{f=1; next} /^## /{f=0} f' "$plugin_root/CHANGELOG.md" | grep -q -F CROSSCHECK_UNATTENDED && echo yes || echo no)" "yes"
+
+  PATH="$old_path"
+}
+
 run_selftest() {
   local failures=0 tmp_home
   # Checks compare sorted output and ordered text: pin C collation so a UTF-8 LANG cannot flip them.
@@ -2977,7 +3316,7 @@ run_selftest() {
   # directory instead of $tmp_home, including its DISABLED sentinel if one
   # happens to be set, silently making every check below fail in a way that
   # looks like a logic bug, not an environment leak. Confirmed the hard way.
-  unset CLAUDE_CONFIG_DIR CROSSCHECK_STATE_DIR CROSSCHECK_MODEL CROSSCHECK_EFFORT CODEX_HOME CROSSCHECK_CHECK_TIMEOUT
+  unset CLAUDE_CONFIG_DIR CROSSCHECK_STATE_DIR CROSSCHECK_MODEL CROSSCHECK_EFFORT CODEX_HOME CROSSCHECK_CHECK_TIMEOUT CROSSCHECK_UNATTENDED
   tmp_home="$(mktemp -d -t crosscheck-selftest.XXXXXX)" || {
     echo "selftest: mktemp -d failed" >&2
     return 1
@@ -3055,6 +3394,12 @@ run_selftest() {
   chmod +x "$fail_stub/codex"
 
   local run="$0"
+
+  if [ "${1:-}" = "unattended" ]; then
+    selftest_unattended
+    selftest_finish
+    return $?
+  fi
 
   # Fake `agy` (Antigravity CLI) for the Gemini engine. Its behavior is picked
   # by the file $AGY_STUB_DIR/mode; it records every call, copies the task file
@@ -5565,8 +5910,8 @@ MM_CLAUDE_EOF
   check "CHANGELOG has a 3.10.0 entry that mentions agy" "$(awk '/^## 3\.10\.0/{f=1; next} /^## /{f=0} f' "$changelog_md" 2>/dev/null | grep -c -F 'agy' | awk '{print ($1 > 0) ? "yes" : "no"}')" "yes"
   check "how-it-works says shell is denied for Gemini" "$(tr -s '[:space:]' ' ' <"$(dirname "$run")/../docs/how-it-works.md" 2>/dev/null | grep -q -F 'denies every shell command' && echo yes || echo no)" "yes"
   check "plugin.json version equals the CHANGELOG top entry" "$(jq -r '.version' "$plugin_json" 2>/dev/null)" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')"
-  check "the CHANGELOG top entry is 3.19.0" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.19.0"
-  check "the README badge says 3.19.0" "$(grep -c -F 'badge/version-3.19.0-' "$readme_md" 2>/dev/null)" "1"
+  check "the CHANGELOG top entry is 3.20.0" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.20.0"
+  check "the README badge says 3.20.0" "$(grep -c -F 'badge/version-3.20.0-' "$readme_md" 2>/dev/null)" "1"
   # 55. Context bundle (`--bundle`): the files and symbols a plan names, cut to
   #     the relevant lines, inside the git root and nothing else.
   local bundle_state="$tmp_home/bundle-state" bundle_repo="$tmp_home/bundle-repo" bundle_plan="$tmp_home/bundle-plan.md" bundle_out bundle_index
@@ -6187,6 +6532,12 @@ MM_CLAUDE_EOF
   sb_rc="$(unset CROSSCHECK_SELFTEST_INNER; CROSSCHECK_SYSBASH="$BASH" selftest_sysbash >/dev/null 2>&1; echo $?)"
   check "sysbash pass: already running under it means no second pass" "$sb_rc" "0"
 
+  selftest_unattended
+  selftest_finish
+}
+
+# Cleanup and summary; reads run_selftest's tmp_home and failures.
+selftest_finish() {
   rm -rf "$tmp_home"
   echo
   if [ "$failures" -eq 0 ]; then
@@ -6658,6 +7009,135 @@ $(jq -r '"unit: \(.engine) \(.key)"' "$DREAM_WORK"/unit.[0-9]*.json 2>/dev/null)
   return 0
 }
 
+deny_exit_plan() {
+  jq -n --arg reason "$1" '{
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: $reason
+    }
+  }'
+}
+
+# --- Unattended mode: nobody answers, so the hook decides from what the script
+# recorded. Each round of each plan of each session has its own random id (the
+# "hash" the session audits), so no report or answer can serve another one. ---
+UNATTENDED_MAX_ROUNDS=3
+
+unattended_on() { [ "${CROSSCHECK_UNATTENDED:-}" = "1" ]; }
+
+unattended_no_id() {
+  log "exitplanmode: unattended, no id: $1, denying"
+  deny_exit_plan "MODO DESATENDIDO. No se puede llevar la cuenta de las rondas de este plan: $1. No audites ni reintentes: avisale al conductor (quien lanzo la sesion) la causa. Ninguna respuesta abre el plan hasta que se corrija."
+}
+
+# $1 = state file, $2 = open id, $3 = plan text hash, $4 = rounds, $5 = passed
+unattended_save() {
+  jq -n --arg ask "$2" --arg text "$3" --argjson rounds "$4" --arg passed "$5" \
+    '{ask:$ask, text:$text, rounds:$rounds, passed:$passed}' >"$1.tmp.$$" 2>/dev/null \
+    && mv "$1.tmp.$$" "$1" 2>/dev/null
+}
+
+# $1 = hook input, $2 = hash of the plan text. Prints a deny, or nothing (allow).
+# shortcut: same-user trust, a session can forge metrics or state; needs a separate OS user to close.
+unattended_gate() {
+  local input="$1" text="$2" session_id key state_file
+  local ask="" asked="" rounds=0 passed="" summary="" failed="" engines="" approved=1
+  local status engine report sha error verdict round stop_ask
+
+  session_id="$(jq -r '.session_id // ""' <<<"$input" 2>/dev/null)"
+  [ -n "$session_id" ] || { unattended_no_id "el hook no recibio session_id"; return; }
+  key="$(jq -r '"\(.session_id)\n\(.tool_input.planFilePath // "")"' <<<"$input" | shasum -a 256 | cut -c1-16)"
+  [ -n "$key" ] || { unattended_no_id "no se pudo calcular la clave del estado (shasum)"; return; }
+  state_file="$(plan_state_file "unattended-$key")"
+  IFS='|' read -r ask asked rounds passed <<<"$(jq -r '"\(.ask // "")|\(.text // "")|\(.rounds // 0)|\(.passed // "")"' "$state_file" 2>/dev/null)"
+  [[ "$ask" =~ ^[0-9a-f]{16}$ ]] || ask=""
+  [[ "$rounds" =~ ^[0-9]+$ ]] || rounds=0
+
+  if [ "$passed" = "$text" ]; then
+    log "exitplanmode: unattended, this text already passed, allowing"
+    return
+  fi
+
+  # A skip counts only with a real answer, and only for the text it was asked about.
+  if [ -n "$ask" ] && [ "$(read_plan_status "$ask")" = "skipped" ] \
+    && [[ "$(jq -r '.decided_by // ""' "$(plan_state_file "$ask")" 2>/dev/null)" == user-answer@* ]]; then
+    if [ "$asked" = "$text" ]; then
+      unattended_save "$state_file" "" "$text" 0 "$text" || { unattended_no_id "no se pudo escribir el estado"; return; }
+      log "exitplanmode: unattended, skipped by a user answer, allowing"
+      return
+    fi
+    ask=""
+  fi
+
+  if [ -n "$ask" ] && [ "$rounds" -lt "$UNATTENDED_MAX_ROUNDS" ]; then
+    # Exit on the first report and a still-running engine could report a HIGH later.
+    if pgrep -f -- "crosscheck.* --run .*$ask" >/dev/null 2>&1; then
+      deny_exit_plan "MODO DESATENDIDO. Todavia corre un engine de esta ronda. Espera su notificacion y volve a llamar ExitPlanMode. Hash de este plan: ${ask}."
+      return
+    fi
+    round=$((rounds + 1))
+    while IFS=$'\t' read -r status engine report sha error; do
+      case "$status" in
+        success|degraded)
+          engines="${engines:+$engines,}$engine"
+          if [ "$(shasum -a 256 "$STATE_ROOT/$report" 2>/dev/null | cut -d' ' -f1)" != "$sha" ]; then
+            approved=0
+            summary="$summary
+- $engine: el reporte falta o fue modificado"
+            continue
+          fi
+          verdict="$(METRICS_FILE=/dev/null; cmd_verdict --hash "$ask" --round "$round" --report "$engine:$STATE_ROOT/$report" 2>&1)" \
+            && [ "${verdict%%$'\n'*}" = "verdict: approve" ] || approved=0
+          summary="$summary
+- $engine: ${verdict#*$'\n'}"
+          ;;
+        failed|timeout) failed="$failed
+- $engine: $error" ;;
+      esac
+    done < <(
+      grep -F "\"$ask\"" "$METRICS_FILE" 2>/dev/null | jq -R -r --arg ask "$ask" '
+        fromjson? | objects | select(.type == "run" and .mode == "plan-review" and .hash == $ask)
+        | [.status, .engine, .report, .report_sha256, .error]
+        | map(if . == null or . == "" then "none" else . end) | @tsv' 2>/dev/null
+    )
+    if [ -n "$engines" ]; then
+      if [ "$approved" -eq 1 ]; then
+        unattended_save "$state_file" "" "$text" 0 "$text" || { unattended_no_id "no se pudo escribir el estado"; return; }
+        log "exitplanmode: unattended, round $round clean, engines=$engines, allowing"
+        return
+      fi
+      rounds="$round"
+      ask=""
+    fi
+  fi
+
+  # An id stays bound to one text, so an answer about an old text opens nothing.
+  [ "$asked" = "$text" ] || ask=""
+  [ -n "$ask" ] || ask="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+  [[ "$ask" =~ ^[0-9a-f]{16}$ ]] || { unattended_no_id "no se pudo generar el id de la ronda"; return; }
+  unattended_save "$state_file" "$ask" "$text" "$rounds" "" || { unattended_no_id "no se pudo escribir el estado"; return; }
+  log "exitplanmode: unattended, rounds=$rounds, denying"
+
+  stop_ask="No saltees la auditoria por tu cuenta: frena y pregunta al conductor (quien lanzo la sesion) con AskUserQuestion. Solo su respuesta a una pregunta con [crosscheck:skip:${ask}] en el texto, y una opcion que empiece con \"No\", abre este plan (recien ahi corre \`crosscheck --skip --hash ${ask}\`)."
+  local launch="Audita ya con los engines configurados usando la skill crosscheck, seccion \"Unattended mode\", sin AskUserQuestion; incorpora los hallazgos al plan y volve a llamar ExitPlanMode. Nunca uses --accept-critical."
+  local body
+  if [ "$rounds" -ge "$UNATTENDED_MAX_ROUNDS" ]; then
+    body="Se hicieron ${UNATTENDED_MAX_ROUNDS} rondas y sigue sin pasar.${summary} No edites y reintentes. ${stop_ask}"
+  elif [ -n "$failed" ] && [ -z "$engines" ]; then
+    body="Ronda $((rounds + 1)) de ${UNATTENDED_MAX_ROUNDS}. Ningun engine respondio:${failed}
+Lanza primero, con este mismo hash, los otros engines configurados que no probaste. Si todos fallaron, reintenta una vez; si vuelve a fallar: ${stop_ask}"
+  elif [ -n "$summary" ]; then
+    body="Ronda $((rounds + 1)) de ${UNATTENDED_MAX_ROUNDS}. La ronda anterior no paso:${summary}
+${launch} Esta ronda va acotada (--scope delta)."
+  else
+    body="Ronda $((rounds + 1)) de ${UNATTENDED_MAX_ROUNDS}. No hay ningun reporte registrado para este plan. ${launch} Si ya lanzaste un engine, lee el stderr de \`--run\`, lanza los otros engines configurados y, si ninguno responde: ${stop_ask}"
+  fi
+  deny_exit_plan "MODO DESATENDIDO. ${body}
+
+Hash de este plan: ${ask}."
+}
+
 # --- hook entry point: PreToolUse/ExitPlanMode (the gate) and
 # PostToolUse/AskUserQuestion (records the user's answers as tokens) ---
 hook_main() {
@@ -6676,11 +7156,18 @@ hook_main() {
   # leaves them behind, and they hold the same plan text.
   find "$TMP_DIR" -mindepth 1 -maxdepth 1 -type d -name 'gemini.*' -mtime "+${STATE_MAX_AGE_DAYS}" -exec rm -rf {} + 2>/dev/null
 
-  [ -f "$DISABLED_SENTINEL" ] && exit 0
+  # Unattended, a file the session can write does not turn the gate off.
+  unattended_on || { [ -f "$DISABLED_SENTINEL" ] && exit 0; }
 
   local input
   input="$(cat)"
-  command -v jq >/dev/null 2>&1 || exit 0
+  if ! command -v jq >/dev/null 2>&1; then
+    if unattended_on && printf '%s' "$input" | grep -qE '"tool_name"[[:space:]]*:[[:space:]]*"ExitPlanMode"'; then
+      echo "crosscheck: MODO DESATENDIDO y no hay jq en el PATH, no se puede auditar. No audites ni reintentes: avisale al conductor." >&2
+      exit 2
+    fi
+    exit 0
+  fi
 
   local hook_event tool_name
   hook_event="$(printf '%s' "$input" | jq -r '.hook_event_name // ""' 2>/dev/null)"
@@ -6697,14 +7184,22 @@ hook_main() {
   # Fail open: nothing to hash means nothing to gate on. Should not happen for
   # a real ExitPlanMode call (the tool always carries plan text), but an older
   # or future Claude Code version that omits the field should not hard-block
-  # Plan Mode.
-  [ -n "$plan_text" ] || exit 0
+  # Plan Mode. Unattended, it denies instead.
+  if [ -z "$plan_text" ]; then
+    unattended_on && deny_exit_plan "MODO DESATENDIDO. El plan esta vacio, no hay nada que auditar. Escribi el plan y volve a llamar ExitPlanMode; si se repite, frena y pregunta al conductor."
+    exit 0
+  fi
 
   record_missing_findings
 
   local hash
   hash="$(printf '%s' "$plan_text" | shasum -a 256 2>/dev/null | cut -c1-16)"
   [ -n "$hash" ] || hash="$(printf '%s' "$plan_text" | cksum | cut -d' ' -f1)"
+
+  if unattended_on; then
+    unattended_gate "$input" "$hash"
+    exit 0
+  fi
 
   local status
   status="$(read_plan_status "$hash")"
@@ -6725,13 +7220,7 @@ hook_main() {
 Opciones: (1) edita el plan para resolver los hallazgos CRITICAL (el hash cambia y se decide de nuevo), o (2) preguntale al usuario (AskUserQuestion, con [crosscheck:accept:${hash}] en el texto de la pregunta y una opcion llamada \"Aceptar tal cual\") si acepta los CRITICAL; solo si elige esa opcion, corre \`crosscheck --accept-critical --hash ${hash}\` (sin su respuesta el comando se rechaza) y volve a llamar ExitPlanMode.
 
 Hash de este plan: ${hash}."
-          jq -n --arg reason "$critical_reason" '{
-            hookSpecificOutput: {
-              hookEventName: "PreToolUse",
-              permissionDecision: "deny",
-              permissionDecisionReason: $reason
-            }
-          }'
+          deny_exit_plan "$critical_reason"
           exit 0
         fi
       fi
@@ -6767,21 +7256,15 @@ Si esta denegacion viene de un plan editado tras incorporar hallazgos de una ron
 
 Hash de este plan: ${hash}. ExitPlanMode no se va a permitir para este texto exacto de plan hasta que una de las dos rutas quede registrada. Si el plan se edita, el hash cambia y hay que decidir de nuevo."
 
-  jq -n --arg reason "$reason" '{
-    hookSpecificOutput: {
-      hookEventName: "PreToolUse",
-      permissionDecision: "deny",
-      permissionDecisionReason: $reason
-    }
-  }'
+  deny_exit_plan "$reason"
   exit 0
 }
 
 case "${1:-}" in
   --selftest)
-    run_selftest
+    run_selftest "${2:-}"
     selftest_rc=$?
-    selftest_sysbash || selftest_rc=1
+    [ "${2:-}" = "unattended" ] || selftest_sysbash || selftest_rc=1
     exit "$selftest_rc"
     ;;
   --run)

@@ -2,6 +2,23 @@
 
 All notable changes to Plan Mode Crosscheck. Follows SemVer.
 
+## 3.20.0
+
+Unattended mode, for sessions nobody watches. Off by default: without it every
+question and deny is as before.
+
+- **`CROSSCHECK_UNATTENDED=1`** in the environment Claude Code is launched with.
+  The `ExitPlanMode` deny orders the audit at once, with no question.
+- **The hook decides from the saved reports.** The plan passes only with no open
+  CRITICAL or HIGH in the last round; folding in MEDIUM or LOW needs no new
+  round. At most 3 rounds, then it says to stop and ask the conductor.
+- **What it does not allow.** No skip without an answer, no `--manual` and no
+  accepted CRITICAL. The `DISABLED` file is ignored, and a missing `jq`, an
+  empty plan, no `session_id` or unwritable state deny. No config key or flag
+  turns the mode on. It does not defend against a session that forges state as
+  your own user, and a hook that crashes or times out still lets the plan
+  through.
+
 ## 3.19.0
 
 A plan that spans several repos is now readable by the Claude and Gemini

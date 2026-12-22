@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-3.19.0-0071e3">
+  <img alt="Version" src="https://img.shields.io/badge/version-3.20.0-0071e3">
   <img alt="Claude Code" src="https://img.shields.io/badge/Claude%20Code-plugin-D97757?logo=anthropic&logoColor=white">
   <img alt="Engines" src="https://img.shields.io/badge/engines-Claude%20%7C%20Codex%20%7C%20Gemini-1d1d1f">
   <img alt="Read-only" src="https://img.shields.io/badge/auditors-read--only-5FA04E">
@@ -74,6 +74,13 @@ never loads the Plan Mode one (`/crosscheck`, about 37 KB).
 After each round you see every finding, one by one, most severe first, with a
 recommendation: one more round, or show the plan. Nothing loops on its own:
 another round always waits for your answer.
+
+**Unattended.** For sessions nobody watches (a ticket runner), start Claude Code
+with `CROSSCHECK_UNATTENDED=1` in its environment. The plan is audited at once,
+with no question, and `ExitPlanMode` passes only when the last round has no open
+CRITICAL or HIGH, at most 3 rounds. It does not allow skipping without an answer
+to a question, `--manual`, or accepting a CRITICAL. Off by default; see
+[How it works](docs/how-it-works.md#unattended-mode).
 
 ## Get started
 
@@ -144,7 +151,8 @@ ever asking, the `crosscheck` skill isn't being invoked: look for a background
 `Bash` task with a descriptive label.
 
 **I want it off for a while.** Create `state/DISABLED` in the plugin's state
-folder. `/crosscheck-research` keeps working. See
+folder. `/crosscheck-research` keeps working. That file is ignored in unattended
+mode: unset `CROSSCHECK_UNATTENDED` where the session is launched. See
 [Configuration](docs/configuration.md#kill-switch).
 
 ## Learn more

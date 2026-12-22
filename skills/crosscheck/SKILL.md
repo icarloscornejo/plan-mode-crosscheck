@@ -1,6 +1,6 @@
 ---
 name: crosscheck
-description: Get an independent second opinion on a finished Plan Mode plan from a Claude model run as a fresh-context read-only `claude -p`, from Codex CLI (a separate model, separate process, read-only view of the repo), from Gemini through the Antigravity CLI (`agy`), or from several of them in parallel, per the engine(s) the user chose in /crosscheck-setup. One trigger: a PreToolUse/ExitPlanMode hook in this plugin denies the tool call and asks you to invoke this skill after checking with the user. An on-demand audit (the user typing /crosscheck, or a plan file a ticket runner wrote) is not this skill: it is the small crosscheck-research skill. Never invoke this on your own initiative outside of the deny reason; it costs the user real time and model usage.
+description: Get an independent second opinion on a finished Plan Mode plan from a Claude model run as a fresh-context read-only `claude -p`, from Codex CLI (a separate model, separate process, read-only view of the repo), from Gemini through the Antigravity CLI (`agy`), or from several of them in parallel, per the engine(s) the user chose in /crosscheck-setup. One trigger: a PreToolUse/ExitPlanMode hook in this plugin denies the tool call and asks you to invoke this skill after checking with the user, or at once in unattended mode. An on-demand audit (the user typing /crosscheck, or a plan file a ticket runner wrote) is not this skill: it is the small crosscheck-research skill. Never invoke this on your own initiative outside of the deny reason; it costs the user real time and model usage.
 ---
 
 # Crosscheck
@@ -73,6 +73,37 @@ ask the skip question (see "The skip question" below), and only on their "No"
 run `crosscheck --skip --hash <hash>` and call `ExitPlanMode` again. `--skip`
 never reads the config (it does not get past the CRITICAL deny, see "CRITICAL
 deny" below).
+
+## Unattended mode
+
+Only when the deny reason starts with `MODO DESATENDIDO` (the user launched
+the session with `CROSSCHECK_UNATTENDED=1`). Nobody is there to answer, so this
+section replaces every question in this file:
+
+- Never ask whether to audit or to do another round. Audit at once.
+- Round 1: steps 3.a to 3.e below, with the engines `--engines-for` prints and
+  `--hash` the id on the reason's `Hash de este plan:` line. It is a new id
+  every round: always take it from the latest reason. Rounds 2 and 3: the same
+  engines with `--scope delta` and a `CHANGES SINCE LAST ROUND:` section, which
+  also explains any HIGH you rejected.
+- Wait for every engine, relay the findings, record them with
+  `--metrics-findings`, fold them in and call `ExitPlanMode`. The hook decides
+  from the reports `--run` saved, so this replaces the end of 3.e: its
+  `--verdict` call stays, but no `--next-round`, no stopping at its `show`
+  answer, no extra round for a gap in the `Coverage:` line. Any open HIGH
+  blocks, `Kind: process` included.
+- From 3.f keep the rules for some engines failing and for a model the account
+  cannot use. When the one engine the size gate picked fails, launch all the
+  untried engines of `run_engines` with the same prompt file and id (this
+  replaces the "first other engine" of 3.f).
+- Stop and ask in three cases: every engine failed and so did one retry, the
+  config is broken (replaces the skip question of Step 0), or the third round
+  did not pass. Ask the conductor (whoever launched the session) with
+  `AskUserQuestion`, with `[crosscheck:skip:<id>]` in the question and an
+  option starting with "No". Run `crosscheck --skip --hash <id>` only after that
+  answer. Never offer `--manual` or `--accept-critical`.
+- A reason with no `Hash de este plan:` line (no `session_id`, state folder or
+  `jq`): do not audit or retry, tell the conductor the cause.
 
 ## Entry point A: a Plan Mode `ExitPlanMode` call was denied
 
@@ -573,7 +604,7 @@ branch of A.3.f applies to it: carry on with the survivors and say which failed
 and why. When every engine of it failed, tell the user why and offer a full
 round.
 
-There is no round limit: the user decides when to stop, and never gets an
+There is no round limit (except in "Unattended mode"): the user decides when to stop, and never gets an
 extra round without saying "Otra ronda".
 
 Only after stating the recommendation, as a separate step, ask the user with
@@ -607,7 +638,7 @@ directly and never load this one.
   user may already have set; don't override them unless asked to. Engine and
   models live in `config.json`, managed with `crosscheck --config get|set` or,
   interactively, `/crosscheck-setup`.
-- There is no round cap. Round counting (`N`) is entirely on this skill's
+- There is no round cap outside "Unattended mode". Round counting (`N`) is entirely on this skill's
   side: it goes in the `ROUND: N` prompt line, task descriptions, `PRIOR
   ROUNDS` and `--metrics-findings --round N`. `--next-round --round` takes
   the completed audit rounds instead, and `--scoped-streak` is kept the same

@@ -146,7 +146,7 @@ reasons that weigh this round's findings against what earlier rounds already
 found, incorporated, or rejected, and only then asks you to decide, with the
 recommended option listed first.
 
-**There is no round cap.** Version 3.2.0 capped rounds at 3 so each one would
+**There is no round cap** (except in [unattended mode](#unattended-mode)). Version 3.2.0 capped rounds at 3 so each one would
 be as valuable as possible, but a cap only cuts rounds off; it does not make
 any of them find more. 3.3.0 removes it and goes after the cause instead, so
 that every round is written as if it were the only one:
@@ -171,8 +171,8 @@ ronda", with the skill's recommendation in front of you.
 
 ### Scoped rounds (3.9.0)
 
-There is still no round cap and no limit that scales with the size of the
-change. A size-based limit would be the 3.2.0 cap again, and the 3.3.0
+With a user answering, there is still no round cap and no limit that scales
+with the size of the change. A size-based limit would be the 3.2.0 cap again, and the 3.3.0
 reasoning still holds: a cap only cuts rounds, it does not make any of them
 find more. Size does not predict rounds anyway: in two measured tickets the
 small change took 6 and 8 rounds, because after the first rounds every HIGH was
@@ -261,6 +261,41 @@ the recorded rounds of two tickets):
 
 Scoped rounds are in their own block of `--stats`, outside the per-engine
 tables and acceptance rates, which keep describing full rounds.
+
+## Unattended mode
+
+With `CROSSCHECK_UNATTENDED=1` in the environment of the Claude Code process,
+the `ExitPlanMode` deny orders the audit instead of asking for it, and the hook
+decides from the reports `--run` saved, never from what the session says.
+
+- **One id per round.** The `Hash de este plan:` of the deny is a random id,
+  kept per session and plan file. Two sessions, or a new plan after one that
+  passed, never share a pass.
+- **What passes.** Every report recorded for the round must count as `approve`
+  under `--verdict` (no CRITICAL or HIGH, readable, file unaltered), with at
+  least one answer. A plan edited after a clean round, to fold in MEDIUM or LOW
+  findings, passes. After a CRITICAL or HIGH it needs a new round. A round where
+  an engine is still running waits.
+- **At most 3 rounds.** After that the deny says to stop and ask the conductor.
+  Engines that failed do not use up a round.
+- **Skips.** Only an answer to a `[crosscheck:skip:<id>]` question opens a plan,
+  and only the text it was asked about. `--manual` is refused and
+  `--accept-critical` opens nothing.
+- **Fail closed.** The `DISABLED` file is ignored, and a missing `jq`, an empty
+  plan, no `session_id` or unwritable state deny instead of allowing.
+
+Limits:
+
+- The session runs as your user: it can forge metrics, state or an engine on
+  `PATH`. The hook stops mistakes and shortcuts, not deliberate forgery.
+- It does not check that the prompt held the whole plan, that every configured
+  engine was launched (one clean answer is enough; the log names who answered),
+  or how much changed after a clean round.
+- A command cannot change the running hook's environment, but whether Claude
+  Code reloads `env` from an edited settings file mid-session is not verified.
+  If it does, a session could turn the mode off and get the attended gate.
+- If the hook crashes or passes its 15 s timeout, Claude Code lets the tool
+  through.
 
 ## The nightly dream (3.16.0)
 

@@ -108,7 +108,7 @@ crosscheck --config check [--engine E --model M [--effort F]]
 
 ## Environment variables
 
-Optional, read by `hooks/crosscheck.sh --run`:
+Optional. All but `CROSSCHECK_UNATTENDED` are read by `hooks/crosscheck.sh --run`:
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -116,6 +116,7 @@ Optional, read by `hooks/crosscheck.sh --run`:
 | `CROSSCHECK_EFFORT` | from `config.json`, else `medium` | `model_reasoning_effort` passed to Codex (`low`, `medium`, `high`, `xhigh`). Overrides the saved choice. |
 | `CROSSCHECK_TIMEOUT` | by effort: `low`/`medium` 600, `high` 1200, `xhigh`/`max` 1800 | Budget, in seconds, for each engine call (Claude, Codex or Gemini, by that engine's effort). Set explicitly, it wins over the effort-based default. Runs in the background, so this only matters if an engine is genuinely stuck. |
 | `CROSSCHECK_STATE_DIR` | unset | Override where logs and state live entirely. |
+| `CROSSCHECK_UNATTENDED` | unset (off) | `1` turns on [unattended mode](how-it-works.md#unattended-mode). Read by the hook from its own environment: set it where Claude Code is launched. No config key or flag does the same. |
 
 **About the default Codex model:** with nothing saved, Codex runs without a
 model flag and uses its own default, which is always one your account can use.
@@ -221,6 +222,8 @@ are not parsed.
 Touch `<state dir>/state/DISABLED` to disable the hook entirely until you
 remove that file. No restart needed; it's checked on every hook invocation.
 This does not affect manual `/crosscheck`, which is a separate path by design.
+In unattended mode the file is ignored (the session could create it): unset
+`CROSSCHECK_UNATTENDED` instead.
 
 ## Verifying it works
 
