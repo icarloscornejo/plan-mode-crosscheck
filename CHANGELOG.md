@@ -2,6 +2,18 @@
 
 All notable changes to Plan Mode Crosscheck. Follows SemVer.
 
+## 3.21.0
+
+The selftest runs its sections at the same time.
+
+- **`--selftest`** runs every section in its own process and sandbox, one job
+  per core, with the run under the system bash in the same pool. Output prints
+  whole per section and failed sections are named.
+- **`--selftest <section>`** runs one section; an unknown name is refused.
+- **`CROSSCHECK_SELFTEST_JOBS`** lowers the number of jobs.
+- The check that a cancelled engine is gone now asks its own stub for its pid,
+  not the whole machine.
+
 ## 3.20.0
 
 Unattended mode, for sessions nobody watches. Off by default: without it every

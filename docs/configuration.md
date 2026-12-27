@@ -240,7 +240,14 @@ transitions, `--run` in both modes against stubbed Claude, Codex and Gemini
 binaries, `--config`, `--prepare`, `--record`, `--skip`, argument validation,
 state-root resolution) with no real API calls and no ChatGPT or Google auth
 needed (a sentinel `agy` first on `PATH` fails the run if any test reaches the
-real one), in a few seconds.
+real one).
+
+The checks are split into sections that run at the same time, each in its own
+process and temporary folder, and the second run under the system bash shares
+the same pool, so the whole suite takes about a minute on a 12-core Mac. There
+is one job per core; `CROSSCHECK_SELFTEST_JOBS` lowers it. Each section's output prints whole when all are done, and the last
+line names the sections that failed. `--selftest <section>` runs one of them and
+prints as it goes (an unknown name lists them).
 
 It does not confirm that the Codex CLI or `agy` is installed and signed in, or
 that the skill behaves correctly inside an actual Claude Code session. For

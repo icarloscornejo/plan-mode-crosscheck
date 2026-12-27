@@ -2962,23 +2962,152 @@ cmd_tmp_dir() {
 # --- self-test: exercises the hash-state machine, --run in both modes
 # against a stubbed codex, --skip, --tmp-dir, argument validation, and
 # state-root resolution. No real Codex call, no ChatGPT auth needed. ---
-# Runs the whole selftest once more under the system bash (3.2 on a stock Mac)
-# so a bash 4+ only construct fails the gate on any machine. The inner run
-# carries CROSSCHECK_SELFTEST_INNER and never recurses. CROSSCHECK_SYSBASH is a
+# The checks are split into sections that run at the same time, each in its own
+# process and sandbox; `--selftest <section>` runs one.
+
+# Every section, the longest first so none starts last.
+SELFTEST_SECTIONS="gemini_timeout unattended_gates unattended gemini models scope gemini_failures metrics verdict config bundle hook dream advisors pool"
+
+# One job per core; CROSSCHECK_SELFTEST_JOBS can only lower it.
+selftest_jobs() {
+  local cores jobs="${CROSSCHECK_SELFTEST_JOBS:-}"
+  cores="$(getconf _NPROCESSORS_ONLN 2>/dev/null)" || cores=2
+  [[ "$jobs" =~ ^[1-9][0-9]*$ ]] && [ "$jobs" -lt "$cores" ] 2>/dev/null || jobs="$cores"
+  printf '%s\n' "$jobs"
+}
+
+# $@ = the bashes. Runs every section under each one in one pool (xargs: bash
+# 3.2 has no `wait -n`), then prints each log whole and names what failed.
+selftest_all() {
+  local logs shell section log ran total=0 failed=""
+  logs="$(mktemp -d -t crosscheck-selftest-logs.XXXXXX)" || return 1
+  for section in $SELFTEST_SECTIONS; do
+    for shell in "$@"; do printf '%s\0' "$shell" "$section" "$logs/$section${shell//\//_}"; done
+  done | CROSSCHECK_SELFTEST_INNER=1 xargs -0 -n 3 -P "$(selftest_jobs)" \
+    "$BASH" -c 'if "$1" "$0" --selftest "$2" >"$3" 2>&1; then : >"$3.ok"; fi' "$0"
+  for section in $SELFTEST_SECTIONS; do
+    for shell in "$@"; do
+      log="$logs/$section${shell//\//_}"
+      echo "== $section ($shell)"
+      cat "$log"
+      ran="$(grep -c -E '^  (ok  |FAIL) ' "$log")"
+      total=$((total + ${ran:-0}))
+      # A lost variable or helper can leave a check comparing "" with "". Check
+      # lines are left out: a check may have these words in its name.
+      # A section that only skips (a missing tool) still ran.
+      if [ ! -e "$log.ok" ] || ! grep -q -E '^  (ok  |FAIL|skip) ' "$log" ||
+        awk '!/^  (ok  |FAIL) / && /unbound variable|command not found/ {bad = 1} END {exit !bad}' "$log"; then
+        failed="$failed $section($shell)"
+      fi
+    done
+  done
+  rm -rf "$logs"
+  echo
+  echo "selftest: $total checks"
+  if [ -n "$failed" ]; then echo "selftest: failed sections:$failed"; return 1; fi
+  echo "selftest: all checks passed"
+}
+
+# Prints the system bash (3.2 on a stock Mac) when the suite must also run under
+# it, so a bash 4+ only construct fails the gate on any machine. A section run
+# carries CROSSCHECK_SELFTEST_INNER and prints nothing. CROSSCHECK_SYSBASH is a
 # test seam for the selftest's own checks of this function.
 selftest_sysbash() {
   local sb="${CROSSCHECK_SYSBASH:-/bin/bash}"
   [ -z "${CROSSCHECK_SELFTEST_INNER:-}" ] || return 0
   [ -x "$sb" ] || return 0
   [ "$sb" != "$BASH" ] || return 0
-  echo "selftest: second pass under $sb"
-  CROSSCHECK_SELFTEST_INNER=1 "$sb" "$0" --selftest
+  printf '%s\n' "$sb"
+}
+
+# --- The pool that runs the sections. Stubs stand in for bash, so no section
+# really runs here.
+selftest_pool() {
+  local pool_dir="$tmp_home/pool" cores out rc
+  local stub="$tmp_home/pool/stub" meet="$tmp_home/pool/meet"
+  mkdir -p "$pool_dir"
+  cores="$(getconf _NPROCESSORS_ONLN)"
+
+  # Two sections that each wait for a line from the other: one at a time, the
+  # first never gets it. The read limit only stops that case from hanging.
+  if [ "$cores" -gt 1 ]; then
+    mkfifo "$pool_dir/a" "$pool_dir/b"
+    {
+      echo "#!$BASH"
+      printf 'd=%q\n' "$pool_dir"
+      cat <<'POOL_MEET_EOF'
+exec 7<>"$d/a" 8<>"$d/b"
+if mkdir "$d/first" 2>/dev/null; then mine=7 other=8; else mine=8 other=7; fi
+echo here >&"$other"
+read -r -t 30 _ <&"$mine" && echo "  ok   met $3"
+POOL_MEET_EOF
+    } >"$meet"
+    chmod +x "$meet"
+    out="$(unset CROSSCHECK_SELFTEST_JOBS; SELFTEST_SECTIONS="one two"; selftest_all "$meet" 2>&1)"
+    rc=$?
+    check "pool: two sections are alive at the same time" "$rc/$(printf '%s\n' "$out" | grep -c '^  ok   met ')" "0/2"
+  else
+    echo "  skip pool: two sections are alive at the same time (one core)"
+  fi
+
+  check "pool: one job per core by default" "$(unset CROSSCHECK_SELFTEST_JOBS; selftest_jobs)" "$cores"
+  check "pool: CROSSCHECK_SELFTEST_JOBS lowers the jobs and never raises them" "$(for j in 1 999999 abc; do CROSSCHECK_SELFTEST_JOBS="$j" selftest_jobs; done | tr '\n' ' ')" "1 $cores $cores "
+
+  {
+    echo "#!$BASH"
+    cat <<'POOL_STUB_EOF'
+case "$3" in
+  wordy) echo "  ok   handles an unbound variable" ;;
+  skips) echo "  skip  a missing tool" ;;
+  good | fail)
+    printf '%s first\n  ok   %s check\n%s last\n' "$3" "$3" "$3"
+    [ "$3" = good ] || exit 3 ;;
+  lost) printf '  ok   lost check\nx.sh: line 1: y: unbound variable\n' ;;
+esac
+POOL_STUB_EOF
+  } >"$stub"
+  chmod +x "$stub"
+
+  out="$(SELFTEST_SECTIONS="wordy skips"; selftest_all "$stub" 2>&1)"
+  check "pool: sections that pass make the pool pass" "$?" "0"
+
+  # A section left out of the list would never run and nothing would say so.
+  check "pool: every section function is in the list" \
+    "$(declare -F | sed -n 's/^declare -f selftest_//p' | grep -v -x -E 'all|jobs|sysbash|finish|unattended_in' | LC_ALL=C sort | tr '\n' ' ')" \
+    "$(printf '%s\n' $SELFTEST_SECTIONS | LC_ALL=C sort | tr '\n' ' ')"
+
+  out="$(SELFTEST_SECTIONS="good fail empty lost"; selftest_all "$stub" 2>&1)"
+  rc=$?
+  check "pool: only the failing sections are named and output prints whole" \
+    "$rc|$(printf '%s\n' "$out" | sed -n 's/^selftest: failed sections://p' | sed 's/([^)]*)//g')|$(printf '%s\n' "$out" | awk '/^== /{name=$2; next} /^$/{name=""} name == "good" || name == "fail"' | tr '\n' ';')" \
+    "1| fail empty lost|good first;  ok   good check;good last;fail first;  ok   fail check;fail last;"
+
+  # The second pass under /bin/bash: a stub stands in for it (seam
+  # CROSSCHECK_SYSBASH), recording its argv and exiting with its first line.
+  local sb_stub="$tmp_home/sysbash-stub" sb_out
+  printf '#!/bin/sh\necho "  ok   stub"\necho "$CROSSCHECK_SELFTEST_INNER $*" >>"%s.args"\nexit "$(cat "%s.rc")"\n' "$sb_stub" "$sb_stub" >"$sb_stub"
+  chmod +x "$sb_stub"
+  printf '3' >"$sb_stub.rc"
+  (unset CROSSCHECK_SELFTEST_INNER; SELFTEST_SECTIONS=one; CROSSCHECK_SYSBASH="$sb_stub" selftest_all "$(CROSSCHECK_SYSBASH="$sb_stub" selftest_sysbash)" >/dev/null 2>&1)
+  rc=$?
+  check "sysbash pass: it runs a section once under /bin/bash and its failure fails the suite" "$rc/$(cat "$sb_stub.args" 2>/dev/null)" "1/1 $0 --selftest one"
+  sb_out="$(CROSSCHECK_SELFTEST_INNER=1 CROSSCHECK_SYSBASH="$sb_stub" selftest_sysbash 2>&1)"
+  check "sysbash pass: the inner run never reruns itself" "$?/$sb_out" "0/"
+  sb_out="$(unset CROSSCHECK_SELFTEST_INNER; CROSSCHECK_SYSBASH="$tmp_home/no-such-bash" selftest_sysbash 2>&1)"
+  check "sysbash pass: no /bin/bash means no second pass" "$?/$sb_out" "0/"
+  sb_out="$(unset CROSSCHECK_SELFTEST_INNER; CROSSCHECK_SYSBASH="$BASH" selftest_sysbash 2>&1)"
+  check "sysbash pass: already running under it means no second pass" "$?/$sb_out" "0/"
 }
 
 # --- Unattended mode (CROSSCHECK_UNATTENDED=1). Called by run_selftest, whose
 # check, give_answer, failures, tmp_home and run it uses. Alone:
-# `--selftest unattended`.
-selftest_unattended() {
+# `--selftest unattended` (the audit, U1 to U6) and `--selftest
+# unattended_gates` (skips, gates and docs, U7 on).
+selftest_unattended() { selftest_unattended_in unattended_audit; }
+selftest_unattended_gates() { selftest_unattended_in unattended_skips; }
+
+# Sandbox and fakes of the two unattended sections; $1 is the one to run.
+selftest_unattended_in() {
   local u_dir="$tmp_home/unattended" u_root u_mode=1 u_out u_rc u_dec u_reason u_id u_first u_i
   local u_bin="$tmp_home/unattended/bin" u_run plugin_root old_path="$PATH"
   u_run="$(cd "$(dirname "$run")" && pwd -P)/$(basename "$run")"
@@ -3058,6 +3187,11 @@ U_CODEX_EOF
     done
   }
 
+  "$1"
+  PATH="$old_path"
+}
+
+unattended_audit() {
   check "unattended: a child env bash is the bash under test" "$(printf '#!/usr/bin/env bash\necho "$BASH_VERSION"\n' >"$u_dir/ver" && chmod +x "$u_dir/ver" && "$u_dir/ver")" "$BASH_VERSION"
 
   # U1 first deny orders the audit
@@ -3124,6 +3258,9 @@ U_CODEX_EOF
   u_hook "plan lone" s6c
   check "unattended lone engine fails: another engine's clean report allows" "$u_dec" "allow"
 
+}
+
+unattended_skips() {
   # U7 skip and accept need an answer
   local u_old u_new u_case
   u_hook "plan skip" s7
@@ -3302,12 +3439,15 @@ U_CODEX_EOF
   check "configuration.md names CROSSCHECK_UNATTENDED" "$(u_doc docs/configuration.md CROSSCHECK_UNATTENDED)" "yes"
   check "how-it-works.md states the trust limit" "$(u_doc docs/how-it-works.md 'not deliberate forgery')" "yes"
   check "CHANGELOG 3.20.0 names CROSSCHECK_UNATTENDED" "$(awk '/^## 3\.20\.0/{f=1; next} /^## /{f=0} f' "$plugin_root/CHANGELOG.md" | grep -q -F CROSSCHECK_UNATTENDED && echo yes || echo no)" "yes"
-
-  PATH="$old_path"
 }
 
 run_selftest() {
   local failures=0 tmp_home
+  # A typo would run nothing and pass.
+  case " $SELFTEST_SECTIONS " in
+    *" $1 "*) ;;
+    *) echo "selftest: no section '$1' (sections: $SELFTEST_SECTIONS)" >&2; return 2 ;;
+  esac
   # Checks compare sorted output and ordered text: pin C collation so a UTF-8 LANG cannot flip them.
   export LC_ALL=C
   # Drop any real CLAUDE_CONFIG_DIR / CROSSCHECK_STATE_DIR inherited from the
@@ -3394,12 +3534,6 @@ run_selftest() {
   chmod +x "$fail_stub/codex"
 
   local run="$0"
-
-  if [ "${1:-}" = "unattended" ]; then
-    selftest_unattended
-    selftest_finish
-    return $?
-  fi
 
   # Fake `agy` (Antigravity CLI) for the Gemini engine. Its behavior is picked
   # by the file $AGY_STUB_DIR/mode; it records every call, copies the task file
@@ -3505,8 +3639,229 @@ esac
 AGY_STUB_EOF
   chmod +x "$agy_dir/agy"
 
+  # Fixtures that more than one section uses. They only assign and define; what
+  # runs the script or git is in a function that the sections needing it call.
+  local out rc phrase mode_check
+  local plan_text2="Implement the thing, but differently." prompt_file="$tmp_home/prompt.md"
+  printf 'ORIGINAL REQUEST:\ndo the thing\n\nPROPOSED PLAN:\n%s\n' "$plan_text2" >"$prompt_file"
+
+  # PATH with the directory holding $1 removed, so a stub or an absence can be
+  # forced for one command without disturbing the rest of the real PATH.
+  strip_cmd_dir() {
+    local cmd="$1" path_in="$2" cmd_path cmd_dir out="" d
+    cmd_path="$(PATH="$path_in" command -v "$cmd" 2>/dev/null)"
+    [ -n "$cmd_path" ] || { printf '%s' "$path_in"; return; }
+    cmd_dir="$(dirname "$cmd_path")"
+    local IFS=':'
+    for d in $path_in; do
+      [ "$d" = "$cmd_dir" ] && continue
+      out="${out:+$out:}$d"
+    done
+    printf '%s' "$out"
+  }
+  # A directory that holds one of them can be a system one (macOS ships
+  # /usr/bin/timeout), so it is mirrored without those two instead of dropped.
+  path_without_timeouts() {
+    local dir out="" mirror index=0 IFS=':'
+    for dir in $PATH; do
+      if [ -e "$dir/timeout" ] || [ -e "$dir/gtimeout" ]; then
+        index=$((index + 1)); mirror="$tmp_home/no-timeouts/$index"
+        mkdir -p "$mirror"
+        ln -s "$dir"/* "$mirror/" 2>/dev/null
+        rm -f "$mirror/timeout" "$mirror/gtimeout"
+        dir="$mirror"
+      fi
+      out="${out:+$out:}$dir"
+    done
+    printf '%s' "$out"
+  }
+
+  local timeout_shim="$tmp_home/timeoutshim" budget_log="$tmp_home/budget.log"
+  mkdir -p "$timeout_shim"
+  { echo '#!/usr/bin/env bash'; echo "printf '%s\\n' \"\$1\" >>\"$budget_log\""; echo 'shift'; echo 'exec "$@"'; } >"$timeout_shim/timeout"
+  chmod +x "$timeout_shim/timeout"
+
+  local claude_stub="$tmp_home/claudestub" claude_args="$tmp_home/claude_args.log" claude_stdin="$tmp_home/claude_stdin.log"
+  mkdir -p "$claude_stub"
+  : >"$claude_args"; : >"$claude_stdin"
+  {
+    echo '#!/usr/bin/env bash'
+    printf 'printf %%s\\\\n "$*" >>%q\n' "$claude_args"
+    printf 'cat >>%q\n' "$claude_stdin"
+    echo 'printf "%s\n" "stub claude finding"'
+  } >"$claude_stub/claude"
+  chmod +x "$claude_stub/claude"
+  local claude_fail="$tmp_home/claudefail" claude_empty="$tmp_home/claudeempty"
+  mkdir -p "$claude_fail" "$claude_empty"
+  { echo '#!/usr/bin/env bash'; echo 'cat >/dev/null'; echo 'echo "boom" >&2'; echo 'exit 1'; } >"$claude_fail/claude"
+  { echo '#!/usr/bin/env bash'; echo 'cat >/dev/null'; echo 'exit 0'; } >"$claude_empty/claude"
+  chmod +x "$claude_fail/claude" "$claude_empty/claude"
+
+  local three_root="$tmp_home/three" three_prompt="$tmp_home/three-prompt.md" three_run
+  # Fake sibling repos. .dotrepo, plain and elsewhere must exist, or "never a
+  # hidden repo, a non-sibling or a non-repo" proves nothing.
+  three_repos() {
+    local three_repo
+    mkdir -p "$three_root/vault/src" "$three_root/drvr/src" "$three_root/nexus/lib" "$three_root/.dotrepo" "$three_root/plain" "$tmp_home/elsewhere"
+    for three_repo in "$three_root/vault" "$three_root/drvr" "$three_root/nexus" "$three_root/.dotrepo" "$tmp_home/elsewhere"; do git init -q "$three_repo"; done
+    three_root="$(cd "$three_root" && pwd -P)"
+    three_run="$(cd "$(dirname "$run")" && pwd -P)/$(basename "$run")"
+    printf 'x' >"$three_root/drvr/src/a.sh"; printf 'x' >"$three_root/nexus/lib/b.sh"; printf 'x' >"$three_root/plain/c.txt"
+    printf 'ROUND: 1\n\nORIGINAL REQUEST:\nread ../drvr/src/a.sh:12 and %s/nexus/lib/b.sh and %s/.dotrepo/x and %s/elsewhere/y and %s/plain/c.txt and %s/vault/src/z\n\nPROPOSED PLAN:\nplan\n' \
+      "$three_root" "$three_root" "$tmp_home" "$three_root" "$three_root" >"$three_prompt"
+  }
+
+  local metrics_root="$tmp_home/metrics-root"
+  mkdir -p "$metrics_root"
+  metrics_findings_bad() {
+    local desc="$1"; shift
+    local before after
+    before="$(wc -l <"$metrics_root/metrics.jsonl" | tr -d ' ')"
+    CROSSCHECK_STATE_DIR="$metrics_root" "$run" --metrics-findings "$@" >/dev/null 2>&1
+    rc=$?
+    after="$(wc -l <"$metrics_root/metrics.jsonl" | tr -d ' ')"
+    check "metrics-findings rejects $desc (exit 2, nothing written)" "$rc/$([ "$before" = "$after" ] && echo same || echo changed)" "2/same"
+  }
+
+  local usage_root="$tmp_home/usage-root" usage_stub="$tmp_home/usagestub" usage_prompt="$tmp_home/usage-prompt.md" usage_metrics
+  usage_metrics="$usage_root/metrics.jsonl"
+  mkdir -p "$usage_root" "$usage_stub/codexok" "$usage_stub/codexfail" "$usage_stub/codextimeout" "$usage_stub/claudejson" "$usage_stub/claudeerror"
+  printf 'ROUND: 1\n\nPROPOSED PLAN:\nusage test\n' >"$usage_prompt"
+  {
+    echo '#!/usr/bin/env bash'
+    echo 'cat >/dev/null'
+    printf '%s\n' "printf '%s\n' '$(jq -nc '{type:"item.completed", item:{type:"agent_message", text:"codex usage finding"}}')'"
+    printf '%s\n' "printf '%s\n' '$(jq -nc '{type:"turn.completed", usage:{input_tokens:100, cached_input_tokens:20, output_tokens:40}}')'"
+    printf '%s\n' "printf '%s\n' '$(jq -nc '{type:"turn.completed", usage:{input_tokens:23, cached_input_tokens:0, output_tokens:5}}')'"
+  } >"$usage_stub/codexok/codex"
+  {
+    echo '#!/usr/bin/env bash'
+    echo 'cat >/dev/null'
+    printf '%s\n' "printf '%s\n' '$(jq -nc '{type:"error", message:"model not supported on this account"}')'"
+    echo 'exit 1'
+  } >"$usage_stub/codexfail/codex"
+  {
+    echo '#!/usr/bin/env bash'
+    echo 'cat >/dev/null'
+    echo 'exit 124'
+  } >"$usage_stub/codextimeout/codex"
+  {
+    echo '#!/usr/bin/env bash'
+    echo 'cat >/dev/null'
+    printf '%s\n' "printf '%s\n' '$(jq -nc '{type:"result", is_error:false, result:"claude json finding", total_cost_usd:0.0123, usage:{input_tokens:10, output_tokens:5, cache_read_input_tokens:3}}')'"
+  } >"$usage_stub/claudejson/claude"
+  {
+    echo '#!/usr/bin/env bash'
+    echo 'cat >/dev/null'
+    printf '%s\n' "printf '%s\n' '$(jq -nc '{type:"result", is_error:true, result:"credit balance too low"}')'"
+  } >"$usage_stub/claudeerror/claude"
+  chmod +x "$usage_stub"/*/codex "$usage_stub"/claudejson/claude "$usage_stub"/claudeerror/claude 2>/dev/null
+  chmod +x "$usage_stub"/*/claude 2>/dev/null
+
+  local next_root="$tmp_home/next-root" next_engine next_out next_rc
+  local scoped_all_both='["scoped",["--engine claude --scope delta","--engine codex --scope delta"]]' scoped_codex='["scoped",["--engine codex --scope delta"]]' show_none='["show",[]]'
+  next_configs() {
+    local engine
+    for engine in both codex claude; do
+      CROSSCHECK_STATE_DIR="$next_root/$engine" "$run" --config set --engine "$engine" --codex-model gpt-a \
+        --claude-model opus-x --codex-effort medium --claude-effort medium >/dev/null 2>&1 </dev/null
+    done
+  }
+  # Prints `[next, launch]` as compact JSON. $1 = config (both|codex|claude).
+  next_round() {
+    local config="$1"; shift
+    CROSSCHECK_STATE_DIR="$next_root/$config" "$run" --next-round "$@" </dev/null 2>/dev/null | jq -c '[.next, .launch]' 2>/dev/null
+  }
+
+  local scope_stats="$tmp_home/scope-stats.jsonl"
+  {
+    echo '{"type":"run","ts":1,"mode":"plan-review","engine":"codex","model":"gpt-a","effort":"medium","round":1,"hash":"f1","repo":"r","status":"success","duration_s":100,"scope":"full"}'
+    echo '{"type":"run","ts":1,"mode":"plan-review","engine":"claude","model":"opus-x","effort":"high","round":1,"hash":"f1","repo":"r","status":"success","duration_s":100,"cost_usd":1,"scope":"full"}'
+    echo '{"type":"findings","ts":2,"hash":"f1","round":1,"engines":"both","scope":"full","repo":"r","counts":{"codex":{"HIGH":2}},"outcomes":[{"severity":"HIGH","source":"codex","status":"incorporated","reason":null},{"severity":"HIGH","source":"codex","status":"rejected","reason":"wrong"}]}'
+    echo '{"type":"run","ts":3,"mode":"plan-review","engine":"codex","model":"gpt-a","effort":"medium","round":2,"hash":"d1","repo":"r","status":"success","duration_s":40,"scope":"delta"}'
+    echo '{"type":"findings","ts":4,"hash":"d1","round":2,"engines":"codex","scope":"delta","repo":"r","counts":{"codex":{"HIGH":1}},"outcomes":[{"severity":"HIGH","source":"codex","status":"incorporated","reason":null}]}'
+  } >"$scope_stats"
+  # The indented lines under a header, up to the next unindented line, so a
+  # delta block placed anywhere cannot leak into the section being checked.
+  stats_section() { printf '%s\n' "$1" | awk -v header="$2" 'f && !/^  / {f=0} index($0, header) == 1 {f=1; next} f'; }
+
+  local scope_root="$tmp_home/scope-root" scope_prompt="$tmp_home/scope-prompt.md" doer_prompt="$tmp_home/doer-prompt.md" noprefix_prompt="$tmp_home/noprefix-prompt.md"
+  printf 'ROUND: 2\n\nORIGINAL REQUEST:\nscopebody request\n\nPROPOSED PLAN:\nscopebody plan\n\nPRIOR ROUNDS:\nround 1: HIGH process, incorporated\n\nCHANGES SINCE LAST ROUND:\nreworded the test step\n' >"$scope_prompt"
+  printf 'ROUND: 3. Audit x\n\nscopebody doer\n\nCHANGES SINCE LAST ROUND: only "Revision 2" changed\n' >"$doer_prompt"
+  printf 'ROUND: 2\n\nscopebody plan\n\nsee CHANGES SINCE LAST ROUND: none listed\n' >"$noprefix_prompt"
+  scope_config() {
+    mkdir -p "$scope_root"
+    CROSSCHECK_STATE_DIR="$scope_root" "$run" --config set --engine both --codex-model gpt-a --claude-model opus-x --codex-effort medium --claude-effort medium >/dev/null 2>&1
+  }
+  # $1 engine, $2 mode, $3 prompt, rest extra --run args; the engine's stdin
+  # ends up in its capture file, truncated first.
+  scope_run() {
+    local engine="$1" mode="$2" prompt="$3"; shift 3
+    : >"$capture_stdin"; : >"$claude_stdin"; : >"$agy_dir/task.masked"
+    HOME="$tmp_home" CROSSCHECK_STATE_DIR="$scope_root" AGY_STUB_DIR="$agy_dir" PATH="$agy_dir:$claude_stub:$stub_bin:$PATH" "$run" --run --engine "$engine" --mode "$mode" --prompt-file "$prompt" "$@" >/dev/null 2>&1 </dev/null
+  }
+  # The gemini copy has its per-run nonce masked, so two runs compare equal.
+  scope_stdin_of() { case "$1" in claude) printf '%s' "$claude_stdin" ;; gemini) printf '%s' "$agy_dir/task.masked" ;; *) printf '%s' "$capture_stdin" ;; esac; }
+  # Offset of $2 in file $1 with whitespace runs collapsed (a wrapped
+  # instruction line still matches); 0 when absent.
+  flat_pos() { tr -s '[:space:]' ' ' <"$1" | awk -v needle="$2" '{print index($0, needle)} END {if (NR == 0) print 0}'; }
+
+  # Both skills (entry A, and entry B in crosscheck-research) read as one text:
+  # these checks guard that every decision exists somewhere, not in which file.
+  local skill_md="$tmp_home/skills-all.md" setup_skill_md
+  cat "$(dirname "$run")/../skills/crosscheck/SKILL.md" "$(dirname "$run")/../skills/crosscheck-research/SKILL.md" >"$skill_md" 2>/dev/null
+  setup_skill_md="$(dirname "$run")/../skills/crosscheck-setup/SKILL.md"
+
+  local timeout_k_dir="$tmp_home/timeoutshim-k" budget_k_log="$tmp_home/budget-k.log"
+  mkdir -p "$timeout_k_dir"
+  cat >"$timeout_k_dir/timeout" <<TIMEOUT_K_EOF
+#!/usr/bin/env bash
+if [ "\$1" = "-k" ]; then shift 2; fi
+printf '%s\n' "\$1" >>"$budget_k_log"
+shift
+exec "\$@"
+TIMEOUT_K_EOF
+  chmod +x "$timeout_k_dir/timeout"
+  local gem_root="$tmp_home/gem-root" gem_prompt="$tmp_home/gem-prompt.md" gem_err="$tmp_home/gem.err" gem_out gem_rc
+  printf 'ROUND: 1\n\nORIGINAL REQUEST:\ngemrequest\n\nPROPOSED PLAN:\ngemplan-secret-marker\n' >"$gem_prompt"
+  gem_config() {
+    mkdir -p "$gem_root"
+    CROSSCHECK_STATE_DIR="$gem_root" HOME="$tmp_home" "$run" --config set --engine claude,codex,gemini --codex-model gpt-a --claude-model opus-x \
+      --codex-effort medium --claude-effort medium --gemini-model gemini-4-argon --gemini-effort high >/dev/null 2>&1 </dev/null
+  }
+  agy_mode() { printf '%s' "$1" >"$agy_dir/mode"; }
+  # One `--run --engine gemini`. GEM_PATH, GEM_TIMEOUT, GEM_PROMPT and GEM_STDIN
+  # are per-call overrides given as prefix assignments.
+  gem_run() {
+    : >"$agy_dir/args.log"
+    env HOME="$tmp_home" CROSSCHECK_STATE_DIR="$gem_root" AGY_STUB_DIR="$agy_dir" PATH="${GEM_PATH:-$timeout_k_dir:$agy_dir:$PATH}" \
+      ${GEM_TIMEOUT:+CROSSCHECK_TIMEOUT=$GEM_TIMEOUT} \
+      "$run" --run --engine gemini --mode plan-review --prompt-file "${GEM_PROMPT:-$gem_prompt}" "$@" <"${GEM_STDIN:-/dev/null}"
+  }
+  gem_state() { if [ -s "$gem_root/state/plan-$1.state" ]; then jq -r '.status' "$gem_root/state/plan-$1.state" 2>/dev/null; else echo none; fi; }
+  gem_last() { jq -r "select(.type == \"run\") | $1" "$gem_root/metrics.jsonl" 2>/dev/null | tail -1; }
+  gem_report_count() { ls "$gem_root/state/reports" 2>/dev/null | wc -l | tr -d ' '; }
+  # $1 description, $2 stub mode, $3 hash, $4 want status, $5 reason fragment.
+  gem_expect_fail() {
+    local desc="$1" mode="$2" case_hash="$3" want_status="$4" want_reason="$5" reports_before reports_after case_rc
+    agy_mode "$mode"
+    reports_before="$(gem_report_count)"
+    gem_run --hash "$case_hash" >/dev/null 2>"$gem_err"
+    case_rc=$?
+    reports_after="$(gem_report_count)"
+    check "$desc: exits 1" "$case_rc" "1"
+    check "$desc: leaves a $want_status run line for gemini" "$(gem_last '"\(.status) \(.engine) \(.hash)"')" "$want_status gemini $case_hash"
+    check "$desc: the hash is not marked reviewed" "$(gem_state "$case_hash")" "none"
+    check "$desc: no report artifact is written" "$reports_after" "$reports_before"
+    check "$desc: the reason is on stderr" "$(grep -c -i -F -- "$want_reason" "$gem_err")" "1"
+  }
+
+  "selftest_$1"
+  selftest_finish
+}
+
+selftest_hook() {
   # 1. hook mode, non-PreToolUse event -> exit 0, no stdout.
-  local out rc
   out="$(printf '{"hook_event_name":"UserPromptSubmit","cwd":"%s"}' "$tmp_home" | HOME="$tmp_home" "$run")"
   rc=$?
   check "non-PreToolUse event exits 0" "$rc" "0"
@@ -3647,7 +4002,6 @@ AGY_STUB_EOF
 
   # 9. Editing the plan (different text -> different hash) requires a fresh
   #    decision, even though the OLD hash is already skipped.
-  local plan_text2="Implement the thing, but differently."
   out="$(jq -n --arg cwd "$tmp_home" --arg plan "$plan_text2" '{hook_event_name:"PreToolUse", tool_name:"ExitPlanMode", tool_input:{plan:$plan}, cwd:$cwd}' | HOME="$tmp_home" "$run")"
   decision="$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // empty' 2>/dev/null)"
   check "editing the plan text requires a new decision" "$decision" "deny"
@@ -3658,9 +4012,8 @@ AGY_STUB_EOF
   # ($HOME/.claude/plan-mode-crosscheck), not bare under $tmp_home: --out is
   # now confined to resolve under $STATE_ROOT (see confine_to_state_root), so
   # a path outside it would be rejected rather than exercising this test.
-  local prompt_file="$tmp_home/prompt.md" out_artifact="$tmp_home/.claude/plan-mode-crosscheck/state/reports/report.md" hash2
+  local out_artifact="$tmp_home/.claude/plan-mode-crosscheck/state/reports/report.md" hash2
   hash2="$(printf '%s' "$plan_text2" | shasum -a 256 | cut -c1-16)"
-  printf 'ORIGINAL REQUEST:\ndo the thing\n\nPROPOSED PLAN:\n%s\n' "$plan_text2" >"$prompt_file"
   out="$(HOME="$tmp_home" PATH="$stub_bin:$PATH" "$run" --run --mode plan-review --prompt-file "$prompt_file" --hash "$hash2" --out "$out_artifact")"
   rc=$?
   check "--run plan-review exits 0" "$rc" "0"
@@ -3772,41 +4125,9 @@ AGY_STUB_EOF
   check "CLAUDE_CONFIG_DIR path does NOT also create a ~/.claude default dir" \
     "$([ -d "$cfgdir_home/.claude" ] && echo yes || echo no)" "no"
 
-  # Helper for the setup-failure tests below: PATH with the directory holding
-  # $1 removed, so a stub or an absence can be forced for one specific command
-  # without disturbing the rest of the real PATH.
-  strip_cmd_dir() {
-    local cmd="$1" path_in="$2" cmd_path cmd_dir out="" d
-    cmd_path="$(PATH="$path_in" command -v "$cmd" 2>/dev/null)"
-    [ -n "$cmd_path" ] || { printf '%s' "$path_in"; return; }
-    cmd_dir="$(dirname "$cmd_path")"
-    local IFS=':'
-    for d in $path_in; do
-      [ "$d" = "$cmd_dir" ] && continue
-      out="${out:+$out:}$d"
-    done
-    printf '%s' "$out"
-  }
-
   # 18. Neither `timeout` nor `gtimeout` on PATH -> setup failure before Codex
   #     ever runs, not the misleading "codex exec failed" the original bug
   #     produced for the same root cause (missing dependency, not Codex).
-  # A directory that holds one of them can be a system one (macOS ships
-  # /usr/bin/timeout), so it is mirrored without those two instead of dropped.
-  path_without_timeouts() {
-    local dir out="" mirror index=0 IFS=':'
-    for dir in $PATH; do
-      if [ -e "$dir/timeout" ] || [ -e "$dir/gtimeout" ]; then
-        index=$((index + 1)); mirror="$tmp_home/no-timeouts/$index"
-        mkdir -p "$mirror"
-        ln -s "$dir"/* "$mirror/" 2>/dev/null
-        rm -f "$mirror/timeout" "$mirror/gtimeout"
-        dir="$mirror"
-      fi
-      out="${out:+$out:}$dir"
-    done
-    printf '%s' "$out"
-  }
   local path_no_timeouts
   path_no_timeouts="$(path_without_timeouts)"
   : >"$capture_file"
@@ -4017,6 +4338,9 @@ AGY_STUB_EOF
     check "umask 000: state file created 0600" "missing" "600"
   fi
 
+}
+
+selftest_config() {
   # 29. Config: no file yet -> `--config get` resolves to today's only
   #     behavior (codex/gpt-6-astra/fable), reported as codex_model_source=default.
   local cfg_file="$tmp_home/.claude/plan-mode-crosscheck/config.json"
@@ -4117,10 +4441,6 @@ AGY_STUB_EOF
   #      (pre-effort) resolves to medium, and the timeout budget follows the
   #      resolved effort unless CROSSCHECK_TIMEOUT is set explicitly. A
   #      `timeout` shim records the budget it was given, then runs the command.
-  local timeout_shim="$tmp_home/timeoutshim" budget_log="$tmp_home/budget.log"
-  mkdir -p "$timeout_shim"
-  { echo '#!/usr/bin/env bash'; echo "printf '%s\\n' \"\$1\" >>\"$budget_log\""; echo 'shift'; echo 'exec "$@"'; } >"$timeout_shim/timeout"
-  chmod +x "$timeout_shim/timeout"
   local effort_case effort_expected_budget
   for effort_case in "medium:600" "high:1200" "xhigh:1800"; do
     out="$(HOME="$tmp_home" "$run" --config set --engine codex --codex-model gpt-9-configtest --claude-model fable --codex-effort "${effort_case%%:*}" --claude-effort medium)"
@@ -4195,16 +4515,6 @@ AGY_STUB_EOF
   # 37. Claude engine: `--run --engine claude` runs a nested `claude -p`
   #     (stubbed here), never touches codex, and opaque model IDs and the
   #     claude effort round-trip untouched.
-  local claude_stub="$tmp_home/claudestub" claude_args="$tmp_home/claude_args.log" claude_stdin="$tmp_home/claude_stdin.log"
-  mkdir -p "$claude_stub"
-  : >"$claude_args"; : >"$claude_stdin"
-  {
-    echo '#!/usr/bin/env bash'
-    printf 'printf %%s\\\\n "$*" >>%q\n' "$claude_args"
-    printf 'cat >>%q\n' "$claude_stdin"
-    echo 'printf "%s\n" "stub claude finding"'
-  } >"$claude_stub/claude"
-  chmod +x "$claude_stub/claude"
   local arn_model="arn:aws:bedrock:us-east-1:123456789012:custom-model/abc"
   out="$(HOME="$tmp_home" "$run" --config set --engine both --codex-model gpt-9-configtest --claude-model "$arn_model" --codex-effort medium --claude-effort max --plan-claude-effort inherit)"
   rc=$?
@@ -4232,17 +4542,9 @@ AGY_STUB_EOF
   #      claude as read-only extra dirs. Fake layout: vault (cwd), drvr and
   #      nexus (named), .dotrepo (named, hidden), elsewhere (named, not a
   #      sibling), plain (named, not a repo). Never HOME, never the state dir.
-  local three_root="$tmp_home/three" three_prompt="$tmp_home/three-prompt.md" three_hash="threerepoclaude1"
+  local three_hash="threerepoclaude1"
   if command -v git >/dev/null 2>&1; then
-    mkdir -p "$three_root/vault/src" "$three_root/drvr/src" "$three_root/nexus/lib" "$three_root/.dotrepo" "$three_root/plain" "$tmp_home/elsewhere"
-    local three_repo
-    for three_repo in "$three_root/vault" "$three_root/drvr" "$three_root/nexus" "$three_root/.dotrepo" "$tmp_home/elsewhere"; do git init -q "$three_repo"; done
-    three_root="$(cd "$three_root" && pwd -P)"
-    local three_run
-    three_run="$(cd "$(dirname "$run")" && pwd -P)/$(basename "$run")"
-    printf 'x' >"$three_root/drvr/src/a.sh"; printf 'x' >"$three_root/nexus/lib/b.sh"; printf 'x' >"$three_root/plain/c.txt"
-    printf 'ROUND: 1\n\nORIGINAL REQUEST:\nread ../drvr/src/a.sh:12 and %s/nexus/lib/b.sh and %s/.dotrepo/x and %s/elsewhere/y and %s/plain/c.txt and %s/vault/src/z\n\nPROPOSED PLAN:\nplan\n' \
-      "$three_root" "$three_root" "$tmp_home" "$three_root" "$three_root" >"$three_prompt"
+    three_repos
     : >"$claude_args"
     ( cd "$three_root/vault/src" && HOME="$tmp_home" PATH="$timeout_shim:$claude_stub:$stub_bin:$PATH" "$three_run" --run --engine claude --mode plan-review --prompt-file "$three_prompt" --hash "$three_hash" >/dev/null 2>&1 )
     check "claude 3 repos: the sibling repo named by a relative path is added" "$(grep -c -F -- "--add-dir $three_root/drvr " "$claude_args")" "1"
@@ -4280,11 +4582,6 @@ AGY_STUB_EOF
 
   # 37d. A failing claude: clean message with no codex wording, no reviewed
   #      state. Empty output fails too.
-  local claude_fail="$tmp_home/claudefail" claude_empty="$tmp_home/claudeempty"
-  mkdir -p "$claude_fail" "$claude_empty"
-  { echo '#!/usr/bin/env bash'; echo 'cat >/dev/null'; echo 'echo "boom" >&2'; echo 'exit 1'; } >"$claude_fail/claude"
-  { echo '#!/usr/bin/env bash'; echo 'cat >/dev/null'; echo 'exit 0'; } >"$claude_empty/claude"
-  chmod +x "$claude_fail/claude" "$claude_empty/claude"
   local claude_fail_hash="claudefailhash001"
   out="$(HOME="$tmp_home" PATH="$claude_fail:$PATH" "$run" --run --engine claude --mode plan-review --prompt-file "$prompt_file" --hash "$claude_fail_hash" 2>&1 >/dev/null)"
   rc=$?
@@ -4391,10 +4688,11 @@ AGY_STUB_EOF
     echo "  skip  failed-publish metrics check (running as root ignores directory permissions)"
   fi
 
+}
+
+selftest_metrics() {
   # 39. `--metrics-findings`: counts by source and severity, validated, and
   #     fail closed (exit 2, nothing written) on any bad argument.
-  local metrics_root="$tmp_home/metrics-root"
-  mkdir -p "$metrics_root"
   CROSSCHECK_STATE_DIR="$metrics_root" "$run" --metrics-findings --hash abc123 --round 1 --engines both \
     --finding HIGH:codex --finding HIGH:ambos --finding LOW:claude >/dev/null 2>&1
   rc=$?
@@ -4403,15 +4701,6 @@ AGY_STUB_EOF
   check "metrics-findings: line records hash, round and engines" "$(jq -r '"\(.type) \(.hash) \(.round) \(.engines)"' "$metrics_root/metrics.jsonl" 2>/dev/null)" "findings abc123 1 both"
   CROSSCHECK_STATE_DIR="$metrics_root" "$run" --metrics-findings --hash abc124 --round 2 --engines claude >/dev/null 2>&1
   check "metrics-findings: no findings is valid and records empty counts" "$(jq -c '.counts' "$metrics_root/metrics.jsonl" 2>/dev/null | tail -1)" "{}"
-  metrics_findings_bad() {
-    local desc="$1"; shift
-    local before after
-    before="$(wc -l <"$metrics_root/metrics.jsonl" | tr -d ' ')"
-    CROSSCHECK_STATE_DIR="$metrics_root" "$run" --metrics-findings "$@" >/dev/null 2>&1
-    rc=$?
-    after="$(wc -l <"$metrics_root/metrics.jsonl" | tr -d ' ')"
-    check "metrics-findings rejects $desc (exit 2, nothing written)" "$rc/$([ "$before" = "$after" ] && echo same || echo changed)" "2/same"
-  }
   metrics_findings_bad "an unknown severity" --hash abc123 --round 1 --engines both --finding BOGUS:codex
   metrics_findings_bad "an unknown source" --hash abc123 --round 1 --engines both --finding HIGH:otro
   metrics_findings_bad "a non-numeric round" --hash abc123 --round x --engines both
@@ -4571,40 +4860,6 @@ AGY_STUB_EOF
 
   # 41. Complete run metrics: duration, status, error and token usage on the
   #     run line, for both engines, failures included.
-  local usage_root="$tmp_home/usage-root" usage_stub="$tmp_home/usagestub" usage_prompt="$tmp_home/usage-prompt.md" usage_metrics
-  usage_metrics="$usage_root/metrics.jsonl"
-  mkdir -p "$usage_root" "$usage_stub/codexok" "$usage_stub/codexfail" "$usage_stub/codextimeout" "$usage_stub/claudejson" "$usage_stub/claudeerror"
-  printf 'ROUND: 1\n\nPROPOSED PLAN:\nusage test\n' >"$usage_prompt"
-  {
-    echo '#!/usr/bin/env bash'
-    echo 'cat >/dev/null'
-    printf '%s\n' "printf '%s\n' '$(jq -nc '{type:"item.completed", item:{type:"agent_message", text:"codex usage finding"}}')'"
-    printf '%s\n' "printf '%s\n' '$(jq -nc '{type:"turn.completed", usage:{input_tokens:100, cached_input_tokens:20, output_tokens:40}}')'"
-    printf '%s\n' "printf '%s\n' '$(jq -nc '{type:"turn.completed", usage:{input_tokens:23, cached_input_tokens:0, output_tokens:5}}')'"
-  } >"$usage_stub/codexok/codex"
-  {
-    echo '#!/usr/bin/env bash'
-    echo 'cat >/dev/null'
-    printf '%s\n' "printf '%s\n' '$(jq -nc '{type:"error", message:"model not supported on this account"}')'"
-    echo 'exit 1'
-  } >"$usage_stub/codexfail/codex"
-  {
-    echo '#!/usr/bin/env bash'
-    echo 'cat >/dev/null'
-    echo 'exit 124'
-  } >"$usage_stub/codextimeout/codex"
-  {
-    echo '#!/usr/bin/env bash'
-    echo 'cat >/dev/null'
-    printf '%s\n' "printf '%s\n' '$(jq -nc '{type:"result", is_error:false, result:"claude json finding", total_cost_usd:0.0123, usage:{input_tokens:10, output_tokens:5, cache_read_input_tokens:3}}')'"
-  } >"$usage_stub/claudejson/claude"
-  {
-    echo '#!/usr/bin/env bash'
-    echo 'cat >/dev/null'
-    printf '%s\n' "printf '%s\n' '$(jq -nc '{type:"result", is_error:true, result:"credit balance too low"}')'"
-  } >"$usage_stub/claudeerror/claude"
-  chmod +x "$usage_stub"/*/codex "$usage_stub"/claudejson/claude "$usage_stub"/claudeerror/claude 2>/dev/null
-  chmod +x "$usage_stub"/*/claude 2>/dev/null
   local usage_env=(env HOME="$tmp_home" CROSSCHECK_STATE_DIR="$usage_root")
   out="$("${usage_env[@]}" PATH="$usage_stub/codexok:$PATH" "$run" --run --mode plan-review --prompt-file "$usage_prompt" --hash a11ce01 2>/dev/null)"
   check "usage: codex run succeeds" "$(printf '%s' "$out" | grep -c 'codex usage finding')" "1"
@@ -4856,18 +5111,8 @@ AGY_STUB_EOF
   # 42. `--next-round`: a pure recommendation from the relayed findings and the
   #     configured engine. Every call carries its own </dev/null: an undispatched
   #     flag falls into the hook's stdin read and would otherwise block.
-  local next_root="$tmp_home/next-root" next_engine next_out next_rc
-  for next_engine in both codex claude; do
-    CROSSCHECK_STATE_DIR="$next_root/$next_engine" "$run" --config set --engine "$next_engine" --codex-model gpt-a \
-      --claude-model opus-x --codex-effort medium --claude-effort medium >/dev/null 2>&1 </dev/null
-  done
-  # Prints `[next, launch]` as compact JSON. $1 = config (both|codex|claude).
-  next_round() {
-    local config="$1"; shift
-    CROSSCHECK_STATE_DIR="$next_root/$config" "$run" --next-round "$@" </dev/null 2>/dev/null | jq -c '[.next, .launch]' 2>/dev/null
-  }
+  next_configs
   # From round 2 on a round only re-audits what was flagged: `full` is never answered.
-  local scoped_all_both='["scoped",["--engine claude --scope delta","--engine codex --scope delta"]]' scoped_codex='["scoped",["--engine codex --scope delta"]]' show_none='["show",[]]'
   check "next-round: round 1 with an incorporated process HIGH is scoped with codex only" "$(next_round both --round 1 --scoped-streak 0 --item HIGH:process:incorporated)" "$scoped_codex"
   check "next-round: an incorporated CRITICAL is scoped with every engine" "$(next_round both --round 2 --scoped-streak 0 --item CRITICAL:process:incorporated)" "$scoped_all_both"
   check "next-round: a change HIGH is scoped with every engine" "$(next_round both --round 2 --scoped-streak 0 --item HIGH:change:incorporated)" "$scoped_all_both"
@@ -4926,46 +5171,21 @@ AGY_STUB_EOF
   scope_lines_before="$(wc -l <"$scope_metrics_root/metrics.jsonl" 2>/dev/null | tr -d ' ')"
   CROSSCHECK_STATE_DIR="$scope_metrics_root" "$run" --metrics-findings --hash d0d2 --round 1 --engines codex --scope partial >/dev/null 2>&1
   check "metrics-findings rejects an unknown --scope (exit 2, nothing written)" "$?/$(wc -l <"$scope_metrics_root/metrics.jsonl" 2>/dev/null | tr -d ' ')" "2/$scope_lines_before"
-  local scope_stats="$tmp_home/scope-stats.jsonl"
-  {
-    echo '{"type":"run","ts":1,"mode":"plan-review","engine":"codex","model":"gpt-a","effort":"medium","round":1,"hash":"f1","repo":"r","status":"success","duration_s":100,"scope":"full"}'
-    echo '{"type":"run","ts":1,"mode":"plan-review","engine":"claude","model":"opus-x","effort":"high","round":1,"hash":"f1","repo":"r","status":"success","duration_s":100,"cost_usd":1,"scope":"full"}'
-    echo '{"type":"findings","ts":2,"hash":"f1","round":1,"engines":"both","scope":"full","repo":"r","counts":{"codex":{"HIGH":2}},"outcomes":[{"severity":"HIGH","source":"codex","status":"incorporated","reason":null},{"severity":"HIGH","source":"codex","status":"rejected","reason":"wrong"}]}'
-    echo '{"type":"run","ts":3,"mode":"plan-review","engine":"codex","model":"gpt-a","effort":"medium","round":2,"hash":"d1","repo":"r","status":"success","duration_s":40,"scope":"delta"}'
-    echo '{"type":"findings","ts":4,"hash":"d1","round":2,"engines":"codex","scope":"delta","repo":"r","counts":{"codex":{"HIGH":1}},"outcomes":[{"severity":"HIGH","source":"codex","status":"incorporated","reason":null}]}'
-  } >"$scope_stats"
   out="$("$run" --stats "$scope_stats")"
-  # The indented lines under a header, up to the next unindented line, so a
-  # delta block placed anywhere cannot leak into the section being checked.
-  stats_section() { printf '%s\n' "$1" | awk -v header="$2" 'f && !/^  / {f=0} index($0, header) == 1 {f=1; next} f'; }
   check "stats: delta rounds get their own block" "$(printf '%s' "$out" | grep -c '^Rondas acotadas (delta)')" "1"
   check "stats: the delta block lists the delta round and its codex run" "$(stats_section "$out" "Rondas acotadas (delta)" | grep -q codex && echo yes || echo no)" "yes"
   check "stats: the audits table counts full rounds only" "$(stats_section "$out" "Auditorias por motor y modelo:" | grep -c '^  codex gpt-a: 1 (duracion media 100s)$')" "1"
   check "stats: acceptance counts the outcomes of delta rounds too, under their model" "$(stats_section "$out" "Aceptacion de hallazgos por motor y modelo" | grep -c '^  codex gpt-a: 2 incorporados, 1 rechazados, 0 sin estado (aceptacion 67%)$')" "1"
   check "stats: a delta codex round of a both config is not a single-engine round" "$(stats_section "$out" "Rondas de un solo motor" | grep -c '^  codex: CRITICAL 0, HIGH 0, MEDIUM 0, LOW 0 (critical+high: 0)$')" "1"
 
+}
+
+selftest_scope() {
   # 44. `--run --scope delta`, both engines and both modes: the Kind sentence
   #     (every run) and the delta block (delta only) sit ABOVE the mode's marker
   #     sentence, so the auditor reads them as instructions, never as data.
-  local scope_root="$tmp_home/scope-root" scope_prompt="$tmp_home/scope-prompt.md" doer_prompt="$tmp_home/doer-prompt.md" noprefix_prompt="$tmp_home/noprefix-prompt.md"
   local scope_engine scope_mode scope_marker scope_copy delta_at kind_at marker_at body_at scope_rc read_at
-  mkdir -p "$scope_root"
-  CROSSCHECK_STATE_DIR="$scope_root" "$run" --config set --engine both --codex-model gpt-a --claude-model opus-x --codex-effort medium --claude-effort medium >/dev/null 2>&1
-  printf 'ROUND: 2\n\nORIGINAL REQUEST:\nscopebody request\n\nPROPOSED PLAN:\nscopebody plan\n\nPRIOR ROUNDS:\nround 1: HIGH process, incorporated\n\nCHANGES SINCE LAST ROUND:\nreworded the test step\n' >"$scope_prompt"
-  printf 'ROUND: 3. Audit x\n\nscopebody doer\n\nCHANGES SINCE LAST ROUND: only "Revision 2" changed\n' >"$doer_prompt"
-  printf 'ROUND: 2\n\nscopebody plan\n\nsee CHANGES SINCE LAST ROUND: none listed\n' >"$noprefix_prompt"
-  # $1 engine, $2 mode, $3 prompt, rest extra --run args; the engine's stdin
-  # ends up in its capture file, truncated first.
-  scope_run() {
-    local engine="$1" mode="$2" prompt="$3"; shift 3
-    : >"$capture_stdin"; : >"$claude_stdin"; : >"$agy_dir/task.masked"
-    HOME="$tmp_home" CROSSCHECK_STATE_DIR="$scope_root" AGY_STUB_DIR="$agy_dir" PATH="$agy_dir:$claude_stub:$stub_bin:$PATH" "$run" --run --engine "$engine" --mode "$mode" --prompt-file "$prompt" "$@" >/dev/null 2>&1 </dev/null
-  }
-  # The gemini copy has its per-run nonce masked, so two runs compare equal.
-  scope_stdin_of() { case "$1" in claude) printf '%s' "$claude_stdin" ;; gemini) printf '%s' "$agy_dir/task.masked" ;; *) printf '%s' "$capture_stdin" ;; esac; }
-  # Offset of $2 in file $1 with whitespace runs collapsed (a wrapped
-  # instruction line still matches); 0 when absent.
-  flat_pos() { tr -s '[:space:]' ' ' <"$1" | awk -v needle="$2" '{print index($0, needle)} END {if (NR == 0) print 0}'; }
+  scope_config
   flat_text() { tr -s '[:space:]' ' ' <"$1" | awk '{print}' | tr -s ' '; }
   # The delta stdin with the scoped block cut out, or the block alone.
   without_delta() { tr -s '[:space:]' ' ' <"$1" | awk -v start="SCOPED ROUND." -v stop="Coverage line) applies unchanged." '{i = index($0, start); j = index($0, stop); if (i == 0 || j < i) print "no scoped block"; else print substr($0, 1, i - 1) substr($0, j + length(stop))}' | tr -s ' '; }
@@ -5067,11 +5287,6 @@ AGY_STUB_EOF
 
   # 45. SKILL.md carries every decision the model needs, as literal text. A
   #     model executes it, so this only guards that the text exists.
-  local skill_md phrase
-  # Both skills (entry A, and entry B in crosscheck-research) read as one text:
-  # these checks guard that every decision exists somewhere, not in which file.
-  skill_md="$tmp_home/skills-all.md"
-  cat "$(dirname "$run")/../skills/crosscheck/SKILL.md" "$(dirname "$run")/../skills/crosscheck-research/SKILL.md" >"$skill_md" 2>/dev/null
   check "SKILL.md is found next to the hook" "$([ -r "$skill_md" ] && [ -s "$skill_md" ] && echo yes || echo no)" "yes"
   for phrase in "--next-round" "--item SEV:KIND:STATUS" "--scoped-streak" "including the round just relayed" "launched verbatim" \
     "every entry of \`launch\`" "--mode research --prompt-file" "even when nothing was incorporated" "(a')" "(c)" \
@@ -5081,6 +5296,9 @@ AGY_STUB_EOF
   done
   check "SKILL.md passes --scope to --metrics-findings" "$(tr -s '[:space:]' ' ' <"$skill_md" 2>/dev/null | grep -q -E -- '--metrics-findings.{0,200}--scope' && echo yes || echo no)" "yes"
 
+}
+
+selftest_gemini() {
   # 46. Gemini engine, config: engine sets, the gemini fields, defaults for old
   #     configs, key order claude/codex/gemini.
   local gem_cfg_root="$tmp_home/gem-cfg-root" gem_cfg_file="$tmp_home/gem-cfg-root/config.json" gem_cfg_out gem_cfg_rc
@@ -5151,33 +5369,7 @@ AGY_STUB_EOF
   # 47. Gemini engine, invocation and success path. Shared helpers for the
   #     sections below: a `timeout` shim that accepts `-k N` and records the
   #     budget, the state root, and small readers for state and run lines.
-  local timeout_k_dir="$tmp_home/timeoutshim-k" budget_k_log="$tmp_home/budget-k.log"
-  mkdir -p "$timeout_k_dir"
-  cat >"$timeout_k_dir/timeout" <<TIMEOUT_K_EOF
-#!/usr/bin/env bash
-if [ "\$1" = "-k" ]; then shift 2; fi
-printf '%s\n' "\$1" >>"$budget_k_log"
-shift
-exec "\$@"
-TIMEOUT_K_EOF
-  chmod +x "$timeout_k_dir/timeout"
-  local gem_root="$tmp_home/gem-root" gem_prompt="$tmp_home/gem-prompt.md" gem_err="$tmp_home/gem.err" gem_out gem_rc
-  mkdir -p "$gem_root"
-  printf 'ROUND: 1\n\nORIGINAL REQUEST:\ngemrequest\n\nPROPOSED PLAN:\ngemplan-secret-marker\n' >"$gem_prompt"
-  CROSSCHECK_STATE_DIR="$gem_root" HOME="$tmp_home" "$run" --config set --engine claude,codex,gemini --codex-model gpt-a --claude-model opus-x \
-    --codex-effort medium --claude-effort medium --gemini-model gemini-4-argon --gemini-effort high >/dev/null 2>&1 </dev/null
-  agy_mode() { printf '%s' "$1" >"$agy_dir/mode"; }
-  # One `--run --engine gemini`. GEM_PATH, GEM_TIMEOUT, GEM_PROMPT and GEM_STDIN
-  # are per-call overrides given as prefix assignments.
-  gem_run() {
-    : >"$agy_dir/args.log"
-    env HOME="$tmp_home" CROSSCHECK_STATE_DIR="$gem_root" AGY_STUB_DIR="$agy_dir" PATH="${GEM_PATH:-$timeout_k_dir:$agy_dir:$PATH}" \
-      ${GEM_TIMEOUT:+CROSSCHECK_TIMEOUT=$GEM_TIMEOUT} \
-      "$run" --run --engine gemini --mode plan-review --prompt-file "${GEM_PROMPT:-$gem_prompt}" "$@" <"${GEM_STDIN:-/dev/null}"
-  }
-  gem_state() { if [ -s "$gem_root/state/plan-$1.state" ]; then jq -r '.status' "$gem_root/state/plan-$1.state" 2>/dev/null; else echo none; fi; }
-  gem_last() { jq -r "select(.type == \"run\") | $1" "$gem_root/metrics.jsonl" 2>/dev/null | tail -1; }
-  gem_report_count() { ls "$gem_root/state/reports" 2>/dev/null | wc -l | tr -d ' '; }
+  gem_config
   local gem_argv_flat gem_task_path
   agy_mode ok
   : >"$budget_k_log"
@@ -5229,20 +5421,6 @@ TIMEOUT_K_EOF
   printf '100 40 10 0 140' >"$agy_dir/usage"
 
   # 48. Read proof: a reply that is not a review never publishes.
-  # $1 description, $2 stub mode, $3 hash, $4 reason fragment.
-  gem_expect_fail() {
-    local desc="$1" mode="$2" case_hash="$3" want_status="$4" want_reason="$5" reports_before reports_after case_rc
-    agy_mode "$mode"
-    reports_before="$(gem_report_count)"
-    gem_run --hash "$case_hash" >/dev/null 2>"$gem_err"
-    case_rc=$?
-    reports_after="$(gem_report_count)"
-    check "$desc: exits 1" "$case_rc" "1"
-    check "$desc: leaves a $want_status run line for gemini" "$(gem_last '"\(.status) \(.engine) \(.hash)"')" "$want_status gemini $case_hash"
-    check "$desc: the hash is not marked reviewed" "$(gem_state "$case_hash")" "none"
-    check "$desc: no report artifact is written" "$reports_after" "$reports_before"
-    check "$desc: the reason is on stderr" "$(grep -c -i -F -- "$want_reason" "$gem_err")" "1"
-  }
   gem_expect_fail "read proof: a reply without the READ-CHECK line" noread 9e1a0021 failed "did not read the whole task file"
   gem_expect_fail "read proof: a partial read that cannot echo the nonce" partial 9e1a0022 failed "did not read the whole task file"
   gem_expect_fail "read proof: only the READ-CHECK line and blanks" only_nonce 9e1a0023 failed "empty response after read check"
@@ -5332,7 +5510,8 @@ TIMEOUT_K_EOF
   agy_mode drain
   ( GEM_PATH="$agy_dir:$PATH" GEM_STDIN="$open_fifo" gem_run --hash 9e1a0056 >"$hang_out" 2>&1; echo $? >"$hang_rc_file" ) &
   hang_pid=$!
-  for hang_tick in $(seq 1 150); do
+  # 60 s: a healthy run leaves at once, and a Mac full of sections is slow.
+  for hang_tick in $(seq 1 600); do
     [ -s "$hang_rc_file" ] && break
     sleep 0.1
   done
@@ -5340,24 +5519,6 @@ TIMEOUT_K_EOF
   exec 9>&-
   wait "$hang_pid" 2>/dev/null
   agy_mode ok
-  #     Real timeout, ignored SIGTERM: the outer kill ends the run (about 32 s).
-  #     This is the only slow gemini test.
-  if PATH="$PATH" command -v timeout >/dev/null 2>&1; then
-    local slow_start slow_end slow_elapsed
-    agy_mode trapterm
-    slow_start="$(date +%s)"
-    GEM_TIMEOUT=2 GEM_PATH="$agy_dir:$PATH" gem_run --hash 9e1a0057 >/dev/null 2>"$gem_err"
-    gem_rc=$?
-    slow_end="$(date +%s)"
-    slow_elapsed=$((slow_end - slow_start))
-    check "gemini hang safety: an agy that ignores SIGTERM is killed, exit 1" "$gem_rc" "1"
-    check "gemini hang safety: the kill lands after the 30 s grace, not before and not much later" "$([ "$slow_elapsed" -ge 30 ] && [ "$slow_elapsed" -le 50 ] && echo in-range || echo "out:${slow_elapsed}s")" "in-range"
-    check "gemini hang safety: the run line is a timeout for gemini" "$(gem_last '"\(.status) \(.engine)"')" "timeout gemini"
-    check "gemini hang safety: the hash is not reviewed" "$(gem_state 9e1a0057)" "none"
-    agy_mode ok
-  else
-    echo "  skip  SIGTERM-ignoring agy test (no GNU timeout on PATH)"
-  fi
   #     Setup failures: agy never runs, no gemini run line, hash not reviewed.
   local setup_root run_lines_before
   setup_root="$tmp_home/gem-fresh-root"
@@ -5394,6 +5555,32 @@ TIMEOUT_K_EOF
     echo "  skip  unwritable state/tmp check (running as root ignores directory permissions)"
   fi
 
+}
+
+selftest_gemini_timeout() {
+  gem_config
+  #     Real timeout, ignored SIGTERM: the outer kill ends the run (about 32 s).
+  #     This is the only slow gemini test.
+  if PATH="$PATH" command -v timeout >/dev/null 2>&1; then
+    local slow_start slow_end slow_elapsed
+    agy_mode trapterm
+    slow_start="$(date +%s)"
+    GEM_TIMEOUT=2 GEM_PATH="$agy_dir:$PATH" gem_run --hash 9e1a0057 >/dev/null 2>"$gem_err"
+    gem_rc=$?
+    slow_end="$(date +%s)"
+    slow_elapsed=$((slow_end - slow_start))
+    check "gemini hang safety: an agy that ignores SIGTERM is killed, exit 1" "$gem_rc" "1"
+    check "gemini hang safety: the kill lands after the 30 s grace, not before and not much later" "$([ "$slow_elapsed" -ge 30 ] && [ "$slow_elapsed" -le 50 ] && echo in-range || echo "out:${slow_elapsed}s")" "in-range"
+    check "gemini hang safety: the run line is a timeout for gemini" "$(gem_last '"\(.status) \(.engine)"')" "timeout gemini"
+    check "gemini hang safety: the hash is not reviewed" "$(gem_state 9e1a0057)" "none"
+    agy_mode ok
+  else
+    echo "  skip  SIGTERM-ignoring agy test (no GNU timeout on PATH)"
+  fi
+}
+
+selftest_gemini_failures() {
+  gem_config
   # 50. Gemini failures: each leaves a failed or timeout run line with engine
   #     gemini, no reviewed state, exit 1, and the reason on stderr.
   gem_expect_fail "gemini ERROR status with a login error" error 9e1a0071 failed "authentication required"
@@ -5451,6 +5638,7 @@ TIMEOUT_K_EOF
     ( cd "$repo_a" && run="$run_absolute" GEM_PROMPT="$dirs_prompt" gem_run --hash 9e1a0109 >/dev/null 2>&1 )
     check "gemini add-dir: a cwd that is already the root adds the task dir and the named sibling" "$(wc -l <"$agy_dir/add_dirs.log" | tr -d ' ')" "2"
     #     A 3-repo plan: both named siblings reach agy, never HOME or the rest.
+    three_repos
     ( cd "$three_root/vault/src" && run="$run_absolute" GEM_PROMPT="$three_prompt" gem_run --hash 9e1a0110 >/dev/null 2>&1 )
     check "gemini 3 repos: the two named sibling repos are added" "$(grep -c -x -F -e "$three_root/drvr" -e "$three_root/nexus" "$agy_dir/add_dirs.log")" "2"
     check "gemini 3 repos: the cwd root is added once" "$(grep -c -x -F -- "$three_root/vault" "$agy_dir/add_dirs.log")" "1"
@@ -5597,6 +5785,7 @@ TIMEOUT_K_EOF
   check "stats (gemini): the gemini block names the models per engine" "$(stats_section "$out" "Rondas con Gemini y otros motores" | grep -c '^  claude opus-x + gemini gemini-4-argon (1 rondas):$')" "1"
   check "stats (gemini): the gemini block has a line per source present" "$(stats_section "$out" "Rondas con Gemini y otros motores" | grep -c -e '^    solo claude: CRITICAL 0, HIGH 1, MEDIUM 0, LOW 0 (critical+high: 1)$' -e '^    solo gemini: CRITICAL 0, HIGH 0, MEDIUM 0, LOW 2 (critical+high: 0)$' -e '^    claude+gemini: CRITICAL 0, HIGH 1, MEDIUM 0, LOW 0 (critical+high: 1)$')" "3"
   #     --next-round launch lists, claude first, gemini last.
+  next_configs
   local next_config
   for next_config in claude,codex,gemini claude,gemini codex,gemini gemini; do
     CROSSCHECK_STATE_DIR="$next_root/$next_config" "$run" --config set --engine "$next_config" --codex-model gpt-a \
@@ -5612,6 +5801,11 @@ TIMEOUT_K_EOF
   check "next-round: show after a scoped round still holds with gemini configured" "$(next_round claude,codex,gemini --round 3 --scoped-streak 1 --item HIGH:process:incorporated)" "$show_none"
   check "next-round: the legacy both still launches claude then codex" "$(next_round both --round 2 --scoped-streak 0 --item CRITICAL:process:incorporated)" "$scoped_all_both"
 
+}
+
+selftest_models() {
+  local path_no_timeouts
+  path_no_timeouts="$(path_without_timeouts)"
   # 52b. Model ids that are listed live, validated by a real call before they
   #      are saved, and reported cleanly when an account cannot use them. Every
   #      CLI here is a stub fed with recorded real output, no network.
@@ -5652,7 +5846,7 @@ case "$(cat "$d/agy.mode" 2>/dev/null)" in
     jq -nc --arg e "$message" '{conversation_id:"",status:"ERROR",response:"",error:$e,finished_reason:"error"}'
     exit 1 ;;
   rc124) exit 124 ;;
-  sleep) exec sleep 4711 ;;
+  sleep) echo $$ >"$d/agy.pid.fifo"; exec sleep 4711 ;;
   *) jq -nc --arg r "$nonce_line"$'\nOK' '{conversation_id:"s",status:"SUCCESS",response:$r,usage:{input_tokens:1,output_tokens:1,total_tokens:2}}' ;;
 esac
 MM_AGY_EOF
@@ -5869,13 +6063,22 @@ MM_CLAUDE_EOF
   check "check works when the script is called by a relative path" "$mm_out" "codex: ok gpt-ok"
   # Cancelling a check leaves nothing running and nothing behind.
   printf 'sleep' >"$mm_dir/agy.mode"
+  # The stub says its own pid on a FIFO, so this never looks at other processes.
+  # Opened read-write first: a stub that never starts cannot block the open.
+  local mm_agy_pid="" mm_tick
+  mkfifo "$mm_dir/agy.pid.fifo"
+  exec 8<>"$mm_dir/agy.pid.fifo"
   env "${mm_envv[@]}" "$run" --config check --engine gemini --model gem-ok >/dev/null 2>&1 </dev/null &
   local mm_pid=$!
-  sleep 3
+  read -r -t 30 mm_agy_pid <&8
+  exec 8>&-
   kill -TERM "$mm_pid" 2>/dev/null
   wait "$mm_pid" 2>/dev/null
-  sleep 1
-  check "a terminated check leaves no engine process alive" "$(pgrep -f 'sleep 4711' | wc -l | tr -d ' ')" "0"
+  for mm_tick in $(seq 1 100); do
+    kill -0 "$mm_agy_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  check "a terminated check leaves no engine process alive" "$([ -z "$mm_agy_pid" ] && echo 'never started' || { kill -0 "$mm_agy_pid" 2>/dev/null && echo alive || echo gone; })" "gone"
   check "a terminated check leaves no throwaway directory" "$(ls "$mm_dir/tmp" | wc -l | tr -d ' ')" "0"
   printf 'ok' >"$mm_dir/agy.mode"
 
@@ -5893,9 +6096,12 @@ MM_CLAUDE_EOF
     check "configuration docs name: $phrase" "$(tr -s '[:space:]' ' ' <"$(dirname "$run")/../docs/configuration.md" 2>/dev/null | grep -q -F -- "$phrase" && echo yes || echo no)" "yes"
   done
 
+}
+
+selftest_bundle() {
+  scope_config
   # 53. Docs and skills carry the Gemini decisions as literal text.
-  local setup_skill_md readme_md changelog_md plugin_json
-  setup_skill_md="$(dirname "$run")/../skills/crosscheck-setup/SKILL.md"
+  local readme_md changelog_md plugin_json
   readme_md="$(dirname "$run")/../README.md"
   changelog_md="$(dirname "$run")/../CHANGELOG.md"
   plugin_json="$(dirname "$run")/../.claude-plugin/plugin.json"
@@ -5910,8 +6116,8 @@ MM_CLAUDE_EOF
   check "CHANGELOG has a 3.10.0 entry that mentions agy" "$(awk '/^## 3\.10\.0/{f=1; next} /^## /{f=0} f' "$changelog_md" 2>/dev/null | grep -c -F 'agy' | awk '{print ($1 > 0) ? "yes" : "no"}')" "yes"
   check "how-it-works says shell is denied for Gemini" "$(tr -s '[:space:]' ' ' <"$(dirname "$run")/../docs/how-it-works.md" 2>/dev/null | grep -q -F 'denies every shell command' && echo yes || echo no)" "yes"
   check "plugin.json version equals the CHANGELOG top entry" "$(jq -r '.version' "$plugin_json" 2>/dev/null)" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')"
-  check "the CHANGELOG top entry is 3.20.0" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.20.0"
-  check "the README badge says 3.20.0" "$(grep -c -F 'badge/version-3.20.0-' "$readme_md" 2>/dev/null)" "1"
+  check "the CHANGELOG top entry is 3.21.0" "$(grep -m1 '^## ' "$changelog_md" 2>/dev/null | sed -E 's/^## ([0-9.]+).*/\1/')" "3.21.0"
+  check "the README badge says 3.21.0" "$(grep -c -F 'badge/version-3.21.0-' "$readme_md" 2>/dev/null)" "1"
   # 55. Context bundle (`--bundle`): the files and symbols a plan names, cut to
   #     the relevant lines, inside the git root and nothing else.
   local bundle_state="$tmp_home/bundle-state" bundle_repo="$tmp_home/bundle-repo" bundle_plan="$tmp_home/bundle-plan.md" bundle_out bundle_index
@@ -6007,6 +6213,9 @@ MM_CLAUDE_EOF
   check "bundle run: a small inlined report is preceded by a crosscheck-report path line" "$(printf '%s\n' "$report_out" | grep -c '^crosscheck-report: /.*\.md$')" "1"
   check "bundle run: that path is a file in the reports directory" "$([ -f "$(printf '%s\n' "$report_out" | sed -n 's/^crosscheck-report: //p')" ] && echo yes || echo no)" "yes"
 
+}
+
+selftest_advisors() {
   # 57. `--metrics-findings --finding-read` and the `--stats` block.
   local read_root="$tmp_home/read-root"
   mkdir -p "$read_root"
@@ -6158,8 +6367,9 @@ MM_CLAUDE_EOF
   done
   check "configuration docs name claude_advisors" "$(grep -q -F 'claude_advisors' "$(dirname "$run")/../docs/configuration.md" && echo yes || echo no)" "yes"
 
-  # 54. Hygiene: the sentinel agy was never called, so no test above reached
-  #     a real or unstubbed Antigravity CLI.
+}
+
+selftest_dream() {
   # 56. Dream (`--dream`): the nightly learning pass. A stub `claude` answers
   #     recorded fixtures by role; no real model is ever called.
   local dr_root="$tmp_home/dream-state" dr_repo="$tmp_home/dream-repo" dr_stub="$tmp_home/dreamstub" dr_pub_root="$tmp_home/dream-pub"
@@ -6362,6 +6572,9 @@ MM_CLAUDE_EOF
   d2 --date 2026-06-03 >/dev/null 2>&1; dr_rc=$?
   check "a failed analyzer call writes its cause to the local report" "$dr_rc/$(grep -c -x 'dream_error: analyzer quota rate limited' "$d2_root/dreams/2026-06-03.md" 2>/dev/null)/$(d2_branches)" "1/1/1"
 
+}
+
+selftest_verdict() {
   # 60. Verdict, size gate, plan effort, ticket key and the new config keys
   #     (CC-7). Fixtures are invented; no engine is called but the stubs.
   local v_root="$tmp_home/cc7-root" v_dir="$tmp_home/cc7-fix" v_out v_rc v_repo="$tmp_home/cc7-repo"
@@ -6515,29 +6728,14 @@ MM_CLAUDE_EOF
   check "skills: both skills use the verdict and the size gate" "$(grep -c -e '--verdict' -e '--engines-for' "$plugin_root/skills/crosscheck/SKILL.md" "$plugin_root/skills/crosscheck-research/SKILL.md" 2>/dev/null | awk -F: '$2 >= 2 {n++} END {print n}')" "2"
 
   check "selftest never reached an unstubbed agy" "$([ -s "$agy_sentinel_log" ] && cat "$agy_sentinel_log" || echo empty)" "empty"
-
-  # The second pass under /bin/bash: a stub stands in for it (seam
-  # CROSSCHECK_SYSBASH), recording its argv and exiting with its first line.
-  local sb_stub="$tmp_home/sysbash-stub" sb_rc
-  printf '#!/bin/sh\necho "$CROSSCHECK_SELFTEST_INNER $*" >"%s.args"\nexit "$(cat "%s.rc")"\n' "$sb_stub" "$sb_stub" >"$sb_stub"
-  chmod +x "$sb_stub"
-  printf '3' >"$sb_stub.rc"
-  sb_rc="$(unset CROSSCHECK_SELFTEST_INNER; CROSSCHECK_SYSBASH="$sb_stub" selftest_sysbash >/dev/null 2>&1; echo $?)"
-  check "sysbash pass: it reruns --selftest once under /bin/bash and returns its exit code" "$sb_rc/$(cat "$sb_stub.args" 2>/dev/null)" "3/1 $0 --selftest"
-  rm -f "$sb_stub.args"
-  sb_rc="$(CROSSCHECK_SELFTEST_INNER=1 CROSSCHECK_SYSBASH="$sb_stub" selftest_sysbash >/dev/null 2>&1; echo $?)"
-  check "sysbash pass: the inner run never reruns itself" "$sb_rc/$([ -e "$sb_stub.args" ] && echo ran || echo none)" "0/none"
-  sb_rc="$(unset CROSSCHECK_SELFTEST_INNER; CROSSCHECK_SYSBASH="$tmp_home/no-such-bash" selftest_sysbash >/dev/null 2>&1; echo $?)"
-  check "sysbash pass: no /bin/bash means no second pass" "$sb_rc/$([ -e "$sb_stub.args" ] && echo ran || echo none)" "0/none"
-  sb_rc="$(unset CROSSCHECK_SELFTEST_INNER; CROSSCHECK_SYSBASH="$BASH" selftest_sysbash >/dev/null 2>&1; echo $?)"
-  check "sysbash pass: already running under it means no second pass" "$sb_rc" "0"
-
-  selftest_unattended
-  selftest_finish
 }
 
-# Cleanup and summary; reads run_selftest's tmp_home and failures.
+# Cleanup and summary; reads run_selftest's sandbox, sentinel and failures.
 selftest_finish() {
+  if [ -s "$agy_sentinel_log" ]; then
+    cat "$agy_sentinel_log"
+    failures=$((failures + 1))
+  fi
   rm -rf "$tmp_home"
   echo
   if [ "$failures" -eq 0 ]; then
@@ -7262,10 +7460,13 @@ Hash de este plan: ${hash}. ExitPlanMode no se va a permitir para este texto exa
 
 case "${1:-}" in
   --selftest)
-    run_selftest "${2:-}"
-    selftest_rc=$?
-    [ "${2:-}" = "unattended" ] || selftest_sysbash || selftest_rc=1
-    exit "$selftest_rc"
+    if [ -n "${2:-}" ]; then
+      run_selftest "$2"
+      exit $?
+    fi
+    sysbash="$(selftest_sysbash)"
+    selftest_all "$BASH" ${sysbash:+"$sysbash"}
+    exit $?
     ;;
   --run)
     mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
